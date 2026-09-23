@@ -1,108 +1,226 @@
-<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>قصي • مدير البثوث</title><style>
-:root{color-scheme:dark;font-family:system-ui}body{margin:0;background:#0c1220;color:#e4eaf7}main{max-width:1100px;margin:40px auto;padding:0 20px}header{display:flex;justify-content:space-between;align-items:center}h1{font-size:32px;margin:0}p{color:#9daec8;line-height:1.8}small{color:#9daec8}.badge{border:1px solid #355445;border-radius:30px;padding:8px 15px;color:#78e1b7}.panel{background:#151e30;border:1px solid #28364f;padding:24px;border-radius:18px;margin:22px 0}input,button{font:inherit;border-radius:10px;padding:12px;border:1px solid #364864}input{background:#0c1220;color:white;flex:1;min-width:100px}button{background:#70e1b4;color:#10251d;cursor:pointer;font-weight:650}button.secondary{background:#23324b;color:#d4e0f5}button.danger{background:#452735;color:#ffbccb}form{display:flex;gap:12px;flex-wrap:wrap}.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:14px}.card{border:1px solid #32405a;border-radius:12px;padding:18px}.card h3{direction:ltr;text-align:right}.row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.file{padding:14px 0;border-bottom:1px solid #29364c;display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap}a{color:#79dcc5}#logs{max-height:280px;overflow:auto;font:14px/1.9 monospace}#error{color:#ffc1c1}h2{font-size:20px}footer{color:#8e9eb6;font-size:13px;margin:30px 0}code{overflow-wrap:anywhere}button:disabled{opacity:.5}
-
-textarea,select{font:inherit;background:#0c1220;color:#e4eaf7;border:1px solid #364864;border-radius:10px;padding:12px;box-sizing:border-box;width:100%}label{display:block;margin:14px 0 6px;color:#becce2}.settings{display:grid;grid-template-columns:1fr 1fr;gap:18px}.settings input{width:100%;box-sizing:border-box}.wide{grid-column:1/-1}.notice{border-right:3px solid #70e1b4;padding:10px 15px;background:#142b2b}#ytstate{white-space:pre-line}button:disabled{cursor:wait} @media(max-width:650px){.settings{grid-template-columns:1fr}header{gap:10px}.wide{grid-column:auto}}
+<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TikTok Live Monitor</title>
+<style>
+:root{color-scheme:dark;font-family:system-ui,sans-serif}
+body{margin:0;background:#0b1220;color:#e6edf7}
+main{max-width:1080px;margin:32px auto;padding:0 18px}
+h1{font-size:28px;margin:0}h2{font-size:18px;margin:0 0 12px}
+p,small{color:#9db0c9;line-height:1.7}
+.panel{background:#141c2c;border:1px solid #2a3850;border-radius:16px;padding:20px;margin:18px 0}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:12px}
+.card{border:1px solid #31425c;border-radius:12px;padding:16px}
+.card h3{margin:0 0 6px;direction:ltr;text-align:right}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+input,button,select,textarea{font:inherit;border-radius:10px;padding:10px 12px;border:1px solid #3a4d68}
+input,select,textarea{background:#0b1220;color:#fff;flex:1;min-width:120px}
+button{background:#6fe0b4;color:#10251d;font-weight:650;cursor:pointer}
+button.secondary{background:#223249;color:#d5e2f5}
+button.danger{background:#3e2430;color:#ffb9c8}
+.badge{display:inline-block;border:1px solid #355445;border-radius:999px;padding:3px 10px;color:#78e1b7;font-size:12px}
+.badge.off{border-color:#5a3a3a;color:#f0b4b4}
+.badge.live{border-color:#3d8;color:#7f6}
+.kv{display:grid;grid-template-columns:120px 1fr;gap:6px 10px;font-size:14px}
+.kv b{color:#c5d4e8;font-weight:600}
+#logs{max-height:260px;overflow:auto;font:13px/1.8 ui-monospace,monospace;background:#0b1220;border-radius:10px;padding:10px}
+#error{color:#ffc4c4;white-space:pre-line}
+label{display:block;margin:10px 0 6px;color:#c5d4e8}
+textarea{width:100%;box-sizing:border-box}
+details{margin-top:12px}
+footer{color:#8a9bb3;font-size:12px;margin:24px 0}
+a{color:#79dcc5}
 </style></head><body><main>
-<header><div><small>V9 • بث متزامن لكل مذيع • إصلاح تغيّر أبعاد الصورة • توكن تيك توك للبثوث المقيدة عمريًا</small><h1>قصي مهاجر عراقي</h1></div><span class="badge">مرصد البثوث</span></header>
-<p>تسجيل أصلي مستقل لكل حساب • حدث يوتيوب مستقل لكل مذيع مباشر يبث بنفس الوقت • اسم المذيع وعنوان البث والهاشتاكات تُجلب تلقائيًا من حسابه</p>
-<div id="error" role="alert" class="notice" hidden></div>
-<section class="panel"><h2>الحسابات التابعة للمذيع</h2>
-<form id="add"><input id="username" placeholder="اسم المستخدم أو رابط الحساب الكامل" required><input id="token" placeholder="توكن الجلسة sessionid — اختياري، للبثوث المقيدة عمريًا"><button>إضافة ومراقبة</button></form>
-<p id="capacity"></p><div id="tasks" class="cards"></div>
-<p class="notice">التوكن هو كوكيز جلسة تيك توك لحساب بالغ، يُستخدم فقط لفتح البثوث المقيدة بفئة عمرية. يُخزن في مجلد البيانات ولا يظهر في الواجهة أو السجلات. استخدم حسابًا مخصصًا له.</p></section>
+<header class="row" style="justify-content:space-between">
+  <div><small>TikTok Live Monitor → Direct Relay → YouTube</small><h1>رصد البث المباشر</h1></div>
+  <span class="badge" id="sysbadge">System</span>
+</header>
+<p id="error" hidden></p>
 
-<section class="panel"><h2>توكن تيك توك — للبثوث المقيدة عمريًا (18+)</h2>
-<p>تيك توك يخفي روابط الفيديو عن الزائر غير المسجّل في البثوث المقيّدة عمريًا، فلا يمكن رصدها ولا تسجيلها. التوكن يفتحها.</p>
-<label for="tokinput">الصق <b>كامل سطر Cookie</b> (أو قيمة <code dir="ltr">sessionid</code> وحدها)</label>
-<textarea id="tokinput" rows="3" dir="ltr" placeholder="sessionid=...; sessionid_ss=...; sid_tt=...; tt-target-idc=useast1a; sid_guard=..."></textarea>
-<div class="row" style="margin-top:12px">
-<button id="tokvalidate" class="secondary">١. فحص التوكن عند تيك توك</button>
-<button id="toksave">٢. فحصه وحفظه لكل الحسابات</button>
-</div>
-<div class="row" style="margin-top:10px">
-<input id="tokuser" dir="ltr" placeholder="اسم حساب مقيد عمريًا (مثال: user.name)">
-<button id="tokcheck" class="secondary">٣. اختبر فتح الحساب</button>
-</div>
-<p id="tokresult" class="notice" hidden></p>
-<div id="tokstate" style="margin-top:14px"></div>
-<p class="notice"><b>مهم:</b> جلسات تيك توك قصيرة العمر. فحصنا على ملف كوكيز حقيقي أظهر <code dir="ltr">sid_guard</code> بعمر <b>6 ساعات</b> فقط، وبعدها يرفض تيك توك التوكن حتى لو كان "صحيحًا". لذلك الصق <b>كامل سطر Cookie</b> لا القيمة وحدها — حتى يرى التطبيق <code dir="ltr">sid_guard</code> ويعرض لك موعد الانتهاء ويحذّرك قبله. الحفظ من هذه اللوحة <b>لا يحتاج Factory reboot</b>.</p>
-<p class="notice" style="border-right-color:#e1b470;background:#2b2414"><b>🚨 أمان:</b> لا تصدّر كوكيز المتصفح كاملة أبدًا. أداة التصدير تُخرج كل المواقع بما فيها <b>جوجل ويوتيوب</b> (<code dir="ltr">SID, HSID, APISID, SAPISID, __Secure-1PSID</code>…) وهذه تعادل كلمة مرورك. التطبيق يحتاج تيك توك فقط — انسخ <code dir="ltr">sessionid</code> وحدها، أو احذف كل سطر لا ينتهي بـ <code dir="ltr">tiktok.com</code>.</p>
+<section class="panel" id="accounts-panel">
+  <h2>Accounts</h2>
+  <form id="add" class="row"><input id="username" placeholder="اسم المستخدم أو رابط الحساب" required>
+    <input id="token" placeholder="توكن sessionid — اختياري للغرف 18+">
+    <button>إضافة ومراقبة</button></form>
+  <p class="row"><button class="secondary" id="reload" type="button">تحديث</button><small id="updated"></small></p>
+  <div id="tasks" class="cards"></div>
+  <details><summary>توكن تيك توك (للبثوث المقيدة عمريًا)</summary>
+    <label>الصق كامل سطر Cookie</label>
+    <textarea id="tokinput" rows="2" dir="ltr" placeholder="sessionid=...; sid_tt=..."></textarea>
+    <div class="row" style="margin-top:8px">
+      <button id="tokvalidate" class="secondary" type="button">فحص التوكن</button>
+      <button id="toksave" type="button">حفظ لكل الحسابات</button>
+      <input id="tokuser" dir="ltr" placeholder="اختبار حساب">
+      <button id="tokcheck" class="secondary" type="button">اختبر الفتح</button>
+    </div>
+    <p id="tokresult" hidden></p>
+    <div id="tokstate"></div>
+  </details>
 </section>
-<section class="panel"><h2>مدير أحداث يوتيوب — بث متزامن</h2>
-<p>يفحص الحسابات المفعّلة، وكل مذيع يفتح بثًا مباشرًا يصير له حدث يوتيوب مستقل باسمه وعنوانه، وتبقى الأحداث كلها تعمل بنفس الوقت حتى تنتهي جلساتها. جلسة جديدة = حدث جديد. لا يرسل شاشة انتظار.</p>
-<div class="row"><button id="ytcheck" class="secondary">١. فحص OAuth والقناة</button><button id="ytstart">٢. تفعيل الإدارة التلقائية</button><button id="ytstop" class="danger">تعطيل وإنهاء الأحداث الجارية</button></div>
-<p id="channel">لم يتم فحص القناة بعد.</p><p id="ytstate">تحميل الحالة…</p>
-<div id="events" class="cards"></div>
-<small id="budget"></small>
-<p class="notice">التفعيل يسمح للتطبيق بإنشاء أحداث متزامنة (حتى الحد الأقصى المحدد)، وبدئها وإنهائها، وحذف أحداثه الفارغة فقط. لا ينظف أحداث النسخ القديمة. إعداد التفعيل محفوظ ويُستأنف بعد إعادة التشغيل. لا ضمان تشغيل 24/7. كل حدث إضافي يستهلك معالجًا وإنترنت؛ راقب أداء الاستضافة.</p>
-<details><summary>قوالب العنوان والوصف — تُطبّق على الأحداث الجديدة</summary>
-<form id="settingsform" style="display:block"><div class="settings">
-<div><label for="privacy">خصوصية الأحداث</label><select id="privacy"><option value="public">عام</option><option value="unlisted">غير مُدرج</option><option value="private">خاص</option></select></div>
-<div class="wide"><label for="titletemplate">قالب العنوان</label><input id="titletemplate" required></div>
-<div class="wide"><label for="desctemplate">قالب الوصف</label><textarea id="desctemplate" rows="6"></textarea></div></div>
-<p>الاسم والعنوان والهاشتاكات تُجلب تلقائيًا من حساب تيك توك المبثوث عند بدء الجلسة: <code dir="ltr">{name}</code> اسم المذيع من حسابه، <code dir="ltr">{title}</code> عنوان بثه على تيك توك، <code dir="ltr">{hashtags}</code> هاشتاكات بثه. متغيرات إضافية: <code dir="ltr">{username} {date} {time} {room_id}</code>. يُضاف رابط حساب المذيع نفسه تلقائيًا لكل حدث. العنوان الناتج حتى 100 حرف. تعديل القوالب يتطلب تعطيل الإدارة وانتظار إغلاق الأحداث.</p>
-<button type="submit" id="savesettings">حفظ إعدادات الأحداث</button></form></details>
+
+<section class="panel" id="youtube-panel">
+  <h2>YouTube</h2>
+  <div class="row">
+    <button id="ytcheck" class="secondary">فحص OAuth والقناة</button>
+    <button id="ytstart">تفعيل البث التلقائي</button>
+    <button id="ytstop" class="danger">إيقاف وإنهاء البث الجاري</button>
+  </div>
+  <div class="kv" style="margin:14px 0">
+    <b>الاتصال</b><span id="ytconn">—</span>
+    <b>حالة البث</b><span id="ytstate">—</span>
+    <b>العنوان الحالي</b><span id="yttitle">—</span>
+    <b>الجلسة</b><span id="ytsession">—</span>
+    <b>Relay</b><span id="ytrelay">—</span>
+  </div>
+  <div id="events" class="cards"></div>
+  <div class="row">
+    <select id="sendmode">
+      <option value="auto">auto — نسخ H264 إن ثبت، وإلا تحويل خفيف 720</option>
+      <option value="copy">copy — بدون إعادة ترميز</option>
+      <option value="fixed720">fixed720 — كانفس ثابت (CPU أعلى)</option>
+      <option value="fixed1080">fixed1080 — كانفس 1080</option>
+    </select>
+    <button class="secondary" id="sendmodeset" type="button">تطبيق الوضع</button>
+  </div>
+  <details><summary>قوالب العنوان والوصف</summary>
+    <form id="settingsform">
+      <label>الخصوصية</label>
+      <select id="privacy"><option value="public">عام</option><option value="unlisted">غير مُدرج</option><option value="private">خاص</option></select>
+      <label>قالب العنوان — الافتراضي: {broadcaster} | {date} {time}</label>
+      <input id="titletemplate">
+      <label>قالب الوصف</label>
+      <textarea id="desctemplate" rows="4"></textarea>
+      <p><small>المتغيرات: {broadcaster} {name} {title} {username} {date} {time} {hashtags} {room_id} — التاريخ والوقت بتوقيت بغداد لحظة بدء جلسة تيك توك.</small></p>
+      <button type="submit" id="savesettings">حفظ</button>
+    </form>
+  </details>
 </section>
-<section class="panel"><h2>التسجيلات المحفوظة</h2><small>تظهر بعد اكتمال تجهيز الملف. HEVC قد يحتاج VLC. لا تقسيم زمني افتراضيًا؛ قد تظهر ملفات منفصلة عند الانقطاع.</small><div id="files"></div></section>
-<section class="panel"><h2>سجل التشغيل</h2><div id="logs"></div></section>
-<footer>أسرار OAuth وتوكنات الجلسات تبقى في Secrets ومجلد البيانات فقط، ولا تظهر في الواجهة. راقب حصة التخزين من Hugging Face. تقدير API محلي وليس قراءة لحصة Google الفعلية. استخدمه للمحتوى الذي تملك حق إعادة نشره.</footer>
-</main><script>
+
+<section class="panel" id="system-panel">
+  <h2>System</h2>
+  <div class="kv">
+    <b>Monitoring</b><span id="mon">—</span>
+    <b>الحسابات</b><span id="nacc">—</span>
+    <b>Relay active</b><span id="nrel">—</span>
+    <b>آخر خطأ</b><span id="lasterr">لا يوجد</span>
+  </div>
+  <h2 style="margin-top:16px">السجل الحي</h2>
+  <div id="logs"></div>
+</section>
+<footer>لا تسجيل محلي ولا أرشيف فيديو. المسار: TikTok → الذاكرة/الأنبوب → FFmpeg → YouTube RTMPS. أسرار OAuth والتوكنات لا تظهر هنا.</footer>
+</main>
+<script>
 const $=id=>document.getElementById(id),esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-let settingsLoaded=false,channelId='',lastY=null,polling=false;
+let settingsLoaded=false,channelId='',lastY=null,polling=false,pollingSince=0;
 function error(text){$('error').textContent=text;$('error').hidden=!text}
-async function api(url,method='GET',body){const r=await fetch(url,{method,cache:'no-store',headers:body?{'Content-Type':'application/json'}:{},body:body?JSON.stringify(body):undefined});let j;try{j=await r.json()}catch{}if(!r.ok)throw Error(typeof j?.detail==='string'?j.detail:'تعذر تنفيذ الطلب');return j}
+async function api(url,method='GET',body){
+  const r=await fetch(url,{method,cache:'no-store',headers:body?{'Content-Type':'application/json'}:{},body:body?JSON.stringify(body):undefined});
+  let j;try{j=await r.json()}catch{}
+  if(!r.ok)throw Error(typeof j?.detail==='string'?j.detail:'تعذر تنفيذ الطلب');return j;
+}
 function fillSettings(s){$('privacy').value=s.privacy||'public';$('titletemplate').value=s.title||'';$('desctemplate').value=s.description||'';settingsLoaded=true}
-async function refresh(){if(polling)return;polling=true;try{
-const [y,s]=await Promise.all([api('/api/youtube'),api('/api/state')]);lastY=y;
-const evs=y.events||[];
-$('capacity').textContent=`${s.version} • حد الحسابات: ${s.max_accounts} • أقصى أحداث يوتيوب متزامنة: ${y.max_events||3}`;
-$('channel').textContent=y.channel?`القناة المرتبطة: ${y.channel.title} · ${y.channel.id}`:'اضغط فحص OAuth للتأكد من القناة قبل النشر.';
-channelId=y.channel?.id||'';
-$('ytstate').textContent=`${y.automatic?'الإدارة التلقائية مفعّلة':'الإدارة التلقائية معطّلة'} · وضع المصدر: ${y.video_mode||'original'} · وضع الإرسال: ${y.send_mode||'copy'} · أحداث جارية: ${evs.length}\n${y.status}`;
-$('events').innerHTML=evs.length?evs.map(e=>`<article class="card"><h3>${esc(e.title||'حدث بث')}</h3><p>@${esc(e.username)}${e.nickname?' · '+esc(e.nickname):''}</p><small>المرحلة: ${esc(e.phase||'—')} · حالة يوتيوب: ${esc(e.youtube_status||'—')}${e.closing?' · جارٍ الإنهاء':''}</small><p>${esc(e.status||e.note||'—')}</p><small>${e.source?esc('مصدر: '+e.source+' · '):''}${Math.floor(e.output_seconds||0)} ثانية إرسال</small>${e.broadcast_id?`<p><a target="_blank" rel="noopener noreferrer" href="https://www.youtube.com/watch?v=${encodeURIComponent(e.broadcast_id)}">فتح الحدث على يوتيوب</a></p>`:''}</article>`).join(''):'<p>لا توجد أحداث جارية. عند بدء أي مذيع مباشرة يُفتح حدث مستقل باسمه وعنوانه من حسابه.</p>';
-$('budget').textContent=`استهلاك API محلي تقديري: ${y.budget?.estimated_units||0} وحدة • جلسات في سجل التطبيق: ${y.history_count||0} • ${y.configured?'أسرار OAuth موجودة (الفحص يؤكد صلاحيتها)':'أسرار OAuth غير مكتملة'}`;
-$('ytstart').disabled=!!y.automatic;$('ytstop').disabled=!y.automatic&&!evs.length;
-$('savesettings').disabled=!!y.automatic||!!evs.length;
-if(!settingsLoaded&&y.settings)fillSettings(y.settings);
-$('tasks').innerHTML=s.tasks.length?s.tasks.map(t=>`<article class="card"><h3>@${esc(t.username)}</h3><p>${esc(t.status)}</p><small>${esc(t.quality||'الجودة لم تحدد بعد')} · ${t.received_mb||0} MB · ${Math.floor((t.elapsed_seconds||0)/60)} دقيقة</small><p>${t.enabled?'المراقبة مفعّلة':'المراقبة معطّلة'} · توكن الجلسة: ${t.has_token?'موجود ✓':'غير مضاف'}</p><div class="row"><button data-user="${esc(t.username)}" data-action="start">تشغيل</button><button class="secondary" data-user="${esc(t.username)}" data-action="stop">إيقاف</button><button class="secondary" data-user="${esc(t.username)}" data-action="token">توكن</button><button class="danger" data-user="${esc(t.username)}" data-action="delete">حذف</button></div></article>`).join(''):'<p>أضف حسابات المذيع المطلوبة فقط.</p>';
-$('files').innerHTML=s.files.length?s.files.map(f=>`<div class="file"><div><code>${esc(f.name)}</code><br><small>${f.mb} MB</small></div><div class="row"><a href="/api/files/${encodeURIComponent(f.name)}">تنزيل</a><button class="danger" data-file="${esc(f.name)}">حذف الملف</button></div></div>`).join(''):'<p>لا توجد ملفات مكتملة بعد.</p>';
-$('logs').innerHTML=s.logs.slice().reverse().map(l=>`<div>${esc(l.time)} · @${esc(l.user)} · ${esc(l.message)}</div>`).join('');
-renderTiktok(s.tiktok);
-}catch(e){error(e.message)}finally{polling=false}}
-function expiryNote(e){if(!e)return '';
- if(e.expired)return `<br><small style="color:#ffc1c1">⚠ انتهت صلاحيته ${esc(e.expires_text)} — حدّثه</small>`;
- const h=Math.floor(e.seconds_left/3600),m=Math.floor((e.seconds_left%3600)/60);
- const warn=e.seconds_left<3600;
- return `<br><small${warn?' style="color:#ffd9a0"':''}>${warn?'⚠ ':''}ينتهي بعد ${h}س ${m}د (${esc(e.expires_text)})</small>`}
+function stateLabel(st){
+  const m={OFFLINE:'Offline',CHECKING:'فحص',LIVE_DETECTED:'اكتشاف LIVE',STARTING:'بدء',LIVE:'LIVE',STALLED:'توقّف المصدر',RECONNECTING:'إعادة اتصال',STOPPING:'إيقاف',ERROR:'خطأ',BACKOFF:'انتظار'};
+  return m[st]||st||'—';
+}
+function fmtDur(s){s=Math.max(0,s|0);const h=Math.floor(s/3600),m=Math.floor((s%3600)/60);return h?h+'س '+m+'د':m+'د '+ (s%60)+'ث'}
+async function refresh(){
+  if(polling&&Date.now()-(pollingSince||0)<30000)return;
+  polling=true;pollingSince=Date.now();
+  try{
+    const [ry,rs]=await Promise.all([
+      api('/api/youtube').then(v=>({v})).catch(e=>({e})),
+      api('/api/state').then(v=>({v})).catch(e=>({e}))
+    ]);
+    const y=ry.v||{events:[],settings:null,channel:null};
+    const s0=rs.v||{tasks:[],logs:[]};
+    const ytError=ry.e?String(ry.e.message||ry.e):'', stateError=rs.e?String(rs.e.message||rs.e):'';
+    if(ry.v)lastY=y;
+    const evs=y.events||[], tasks=s0.tasks||[];
+    const notes=[]; if(ytError)notes.push(ytError); if(stateError)notes.push(stateError); error(notes.join('\n'));
+
+    $('tasks').innerHTML=tasks.length?tasks.map(x=>{
+      const live=x.state==='LIVE';
+      return `<article class="card"><h3>@${esc(x.username)}</h3>
+        <p><span class="badge ${live?'live':(x.state==='OFFLINE'?'off':'')}">${esc(stateLabel(x.state))}</span>
+          ${x.nickname?' · '+esc(x.nickname):''}</p>
+        <p>LIVE منذ: ${live?esc(fmtDur(x.live_for||0)):'—'}</p>
+        <p>المصدر: ${esc(x.source||'—')}</p>
+        <p>Codec: ${esc(x.codec||'—')} · ${esc(x.quality||'')}</p>
+        <p>PID: ${x.relay_pid||'—'} · بايت: ${esc(x.bytes_received||0)} · إعادة: ${esc(x.restarts||0)}</p>
+        <p>YouTube: ${esc(x.youtube_status||'—')}${x.relay_alive?' · Relay':' '}</p>
+        <small>${esc(x.status||'')}${x.last_error?' · '+esc(x.last_error):''}</small>
+        <p>توكن: ${x.has_token?'موجود ✓':'غير مضاف'}</p>
+        <div class="row">
+          <button data-user="${esc(x.username)}" data-action="start">تشغيل</button>
+          <button class="secondary" data-user="${esc(x.username)}" data-action="stop">إيقاف</button>
+          <button class="secondary" data-user="${esc(x.username)}" data-action="token">توكن</button>
+          <button class="danger" data-user="${esc(x.username)}" data-action="delete">حذف</button>
+        </div></article>`;
+    }).join(''):'<p>أضف حسابات للمراقبة.</p>';
+
+    const ev=evs[0]||null;
+    const conn=[];
+    if(y.oauth_configured||y.configured) conn.push(y.channel?('OAuth: '+y.channel.title):'OAuth موجود');
+    else conn.push('OAuth غير مفعّل');
+    if(y.rtmp_configured||s0.rtmp_configured) conn.push('RTMPS env جاهز');
+    else conn.push('لا YOUTUBE_RTMP_URL/KEY');
+    if(!(y.metadata_automation||s0.metadata_automation)) conn.push('تحديث العنوان غير متاح بدون OAuth — الفيديو لا يتوقف');
+    $('ytconn').textContent=conn.join(' · ');
+    $('ytstate').textContent=y.automatic?(y.status||'أتمتة OAuth مفعّلة'):(s0.rtmp_configured?'Relay عبر RTMPS بدون OAuth':'معطّل');
+    const liveTask=tasks.find(t=>t.relay_alive||t.state==='LIVE');
+    $('yttitle').textContent=ev?(ev.title||'—'):(liveTask&&liveTask.session_title)||'لا بث جارٍ';
+    $('ytsession').textContent=ev?(ev.username+' · '+(ev.youtube_status||ev.phase||'')):(liveTask?liveTask.username:'—');
+    $('ytrelay').textContent=String(s0.active_relays||evs.length||0)+' نشط';
+    $('events').innerHTML=evs.length?evs.map(e=>`<article class="card"><h3>${esc(e.title||'بث')}</h3>
+      <p>@${esc(e.username)} · ${esc(e.phase||'')} · YT ${esc(e.youtube_status||'—')}</p>
+      <p>المصدر: ${esc(e.source||'—')}</p>
+      <small>${esc(e.status||e.note||'')} · ${Math.floor(e.output_seconds||0)} ث</small>
+      ${e.broadcast_id?`<p><a target="_blank" rel="noopener" href="https://www.youtube.com/watch?v=${encodeURIComponent(e.broadcast_id)}">فتح على يوتيوب</a></p>`:''}
+    </article>`).join(''):'<p>عند LIVE يُفتح Relay عبر RTMPS (مفتاح البيئة أو OAuth). فشل تحديث العنوان لا يوقف الفيديو.</p>';
+
+    const lastErr=tasks.map(t=>t.last_error).filter(Boolean)[0] || (s0.logs||[]).filter(l=>/error|فشل|stall|خطأ/i.test(l.message||'')).slice(-1)[0]?.message || 'لا يوجد';
+    $('mon').textContent=s0.monitor_running?'يعمل':'متوقف';
+    $('nacc').textContent=String(tasks.length);
+    $('nrel').textContent=String(s0.active_relays||evs.length||0)+' / '+(s0.max_concurrent_relays||'?');
+    $('ncpu').textContent=(s0.load1!=null?('load '+s0.load1+' / '+ (s0.cpus||'?')+' CPU'):'—');
+    $('nram').textContent=(s0.mem_avail_mb!=null?(s0.mem_avail_mb+' MB متاح / '+s0.mem_total_mb+' MB'):'—');
+    $('lasterr').textContent=lastErr;
+    $('sysbadge').textContent=s0.monitor_running?'Monitor · ON':'Monitor · OFF';
+    $('updated').textContent='آخر تحديث '+new Date().toLocaleTimeString('ar-IQ')+' · فحص كل '+(s0.check_interval||'?')+'ث · stall '+(s0.source_stall_timeout||'?')+'ث';
+
+    const cur=y.send_mode_setting||y.send_mode||'auto';
+    const sel=$('sendmode'); if(document.activeElement!==sel) sel.value=['auto','fixed720','fixed1080','copy'].includes(cur)?cur:'auto';
+    $('ytstart').disabled=!!y.automatic; $('ytstop').disabled=!y.automatic&&!evs.length;
+    $('savesettings').disabled=!!y.automatic||!!evs.length;
+    if(!settingsLoaded&&y.settings)fillSettings(y.settings);
+    channelId=y.channel?.id||channelId;
+
+    $('logs').innerHTML=(s0.logs||[]).slice().reverse().map(l=>`<div>${esc(l.time||'')} · @${esc(l.user||'')} · ${esc(l.message||'')}</div>`).join('')||'<p>لا أحداث بعد.</p>';
+    renderTiktok(s0.tiktok);
+  } finally {polling=false}
+}
 function renderTiktok(t){if(!t){$('tokstate').innerHTML='';return}
-const accts=Object.entries(t.accounts||{});
-let rows=`<div class="file"><div>توكن عام (كل الحسابات)</div><div>${t.default_authenticated?`<span class="badge">مفعّل</span> ${esc(t.default_masked)} <small>· ${esc(t.default_source||'')}</small>${expiryNote(t.default_expiry)}`:'<small>غير مضبوط</small>'}</div></div>`;
-rows+=accts.length?accts.map(([u,v])=>`<div class="file"><div>@${esc(u)}</div><div>${v.authenticated?`<span class="badge">له توكن</span> ${esc(v.masked)} <small>· ${esc(v.source||'')}${v.tt_target_idc?' · '+esc(v.tt_target_idc):''}</small>${expiryNote(v.expiry)}`:'<small>يعتمد على التوكن العام</small>'}</div></div>`).join(''):'';
-$('tokstate').innerHTML=rows}
+  const accts=Object.entries(t.accounts||{});
+  let rows=`<small>توكن عام: ${t.default_authenticated?esc(t.default_masked):'غير مضبوط'}</small>`;
+  rows+=accts.map(([u,v])=>`<div>@${esc(u)} — ${v.authenticated?esc(v.masked):'يعتمد على العام'}</div>`).join('');
+  $('tokstate').innerHTML=rows}
 function tokShow(html){const e=$('tokresult');e.innerHTML=html;e.hidden=false}
-$('tokvalidate').onclick=async()=>{const raw=$('tokinput').value.trim();if(!raw){tokShow('✖ الصق التوكن أولًا');return}
-try{error('');$('tokvalidate').disabled=true;tokShow('… يسأل تيك توك');
-const r=await api('/api/tiktok/token/validate','POST',{token:raw});
-tokShow(`<b>${r.ok?'✔ ':'✖ '}${esc(r.message||'')}</b>`+(r.checks?.length?`<br><small>${r.checks.map(esc).join('<br>')}</small>`:'')+(r.account?`<br><small dir="ltr">${esc(JSON.stringify(r.account))}</small>`:''));
-if(r.ok)await refresh()}catch(e){tokShow('✖ '+esc(e.message))}finally{$('tokvalidate').disabled=false}};
-$('toksave').onclick=async()=>{const raw=$('tokinput').value.trim();if(!raw){tokShow('✖ الصق التوكن أولًا');return}
-try{error('');$('toksave').disabled=true;tokShow('… فحص ثم حفظ');
-const r=await api('/api/tiktok/token/validate','POST',{token:raw});
-if(!r.ok){tokShow(`✖ لم يُحفظ — ${esc(r.message||'')}`+(r.checks?.length?`<br><small>${r.checks.map(esc).join('<br>')}</small>`:''));return}
-tokShow(`<b>✔ حُفظ ويعمل</b><br><small>${esc(r.message||'')} · ${esc(r.sessionid_masked||'')}</small>`);
-$('tokinput').value='';await refresh()}catch(e){tokShow('✖ '+esc(e.message))}finally{$('toksave').disabled=false}};
-$('tokcheck').onclick=async()=>{const u=$('tokuser').value.trim();if(!u){tokShow('✖ اكتب اسم الحساب');return}
-try{error('');$('tokcheck').disabled=true;tokShow('… يختبر فتح الحساب عند تيك توك');
-const r=await api('/api/tiktok/token/check/'+encodeURIComponent(u),'POST');
-tokShow(`<b>${r.ok===false?'✖ ':'✔ '}${esc(r.message||r.result||'')}</b><br><small dir="ltr">result=${esc(r.result||'')} · anonymous=${r.anonymous?.urls??'—'} urls · authenticated=${r.authenticated?.urls??'—'} urls · token_configured=${r.token_configured}</small>`)}catch(e){tokShow('✖ '+esc(e.message))}finally{$('tokcheck').disabled=false}};
-$('ytcheck').onclick=async()=>{try{error('');$('ytcheck').disabled=true;const j=await api('/api/youtube/check','POST');channelId=j.channel.id;await refresh();alert(`تم تفويض القناة: ${j.channel.title}\n${j.channel.id}\nلم يُنشأ أو يُنشر أي حدث بهذا الفحص.`)}catch(e){error(e.message)}finally{$('ytcheck').disabled=false}};
-$('ytstart').onclick=async()=>{try{if(!channelId)throw Error('اضغط فحص OAuth أولًا');if(!confirm(`تفعيل إنشاء وبدء أحداث تلقائية لقناة ${lastY?.channel?.title||channelId}؟\nالخصوصية: ${lastY?.settings?.privacy}\nلكل مذيع مباشر حدث مستقل يبث بنفس الوقت (حتى ${lastY?.max_events||3} أحداث)، واسمه وعنوانه وهاشتاكاته تُجلب من حساب تيك توك نفسه.`))return;error('');await api('/api/youtube/start','POST',{channel_id:channelId});await refresh()}catch(e){error(e.message)}};
-$('ytstop').onclick=async()=>{if(!confirm('تعطيل الإدارة وإنهاء جميع الأحداث الجارية مع الاحتفاظ بالأرشيف؟'))return;try{error('');await api('/api/youtube/stop','POST');await refresh()}catch(e){error(e.message)}};
-$('settingsform').onsubmit=async e=>{e.preventDefault();try{error('');await api('/api/youtube/settings','POST',{name:'',privacy:$('privacy').value,title:$('titletemplate').value,description:$('desctemplate').value});settingsLoaded=false;await refresh()}catch(e){error(e.message)}};
-$('add').onsubmit=async e=>{e.preventDefault();try{error('');await api('/api/accounts','POST',{username:$('username').value,token:$('token').value});$('username').value='';$('token').value='';await refresh()}catch(e){error(e.message)}};
+$('tokvalidate').onclick=async()=>{const raw=$('tokinput').value.trim();if(!raw){tokShow('الصق التوكن أولًا');return}
+  try{$('tokvalidate').disabled=true;const r=await api('/api/tiktok/token/validate','POST',{token:raw});tokShow(esc(r.message||''));if(r.ok)await refresh()}catch(e){tokShow(esc(e.message))}finally{$('tokvalidate').disabled=false}};
+$('toksave').onclick=async()=>{const raw=$('tokinput').value.trim();if(!raw){tokShow('الصق التوكن أولًا');return}
+  try{$('toksave').disabled=true;const r=await api('/api/tiktok/token/validate','POST',{token:raw});tokShow(esc(r.message||''));if(r.ok){$('tokinput').value='';await refresh()}}catch(e){tokShow(esc(e.message))}finally{$('toksave').disabled=false}};
+$('tokcheck').onclick=async()=>{const u=$('tokuser').value.trim();if(!u){tokShow('اكتب اسم الحساب');return}
+  try{$('tokcheck').disabled=true;const r=await api('/api/tiktok/token/check/'+encodeURIComponent(u),'POST');tokShow(esc(r.message||r.result||''))}catch(e){tokShow(esc(e.message))}finally{$('tokcheck').disabled=false}};
+$('sendmodeset').onclick=async()=>{try{$('sendmodeset').disabled=true;await api('/api/youtube/settings','POST',{send_mode:$('sendmode').value});await refresh()}catch(e){error(e.message)}finally{$('sendmodeset').disabled=false}};
+$('ytcheck').onclick=async()=>{try{$('ytcheck').disabled=true;const j=await api('/api/youtube/check','POST');channelId=j.channel.id;await refresh();alert('القناة: '+j.channel.title)}catch(e){error(e.message)}finally{$('ytcheck').disabled=false}};
+$('ytstart').onclick=async()=>{try{if(!channelId)throw Error('افحص OAuth أولًا');if(!confirm('تفعيل Relay التلقائي إلى يوتيوب؟'))return;await api('/api/youtube/start','POST',{channel_id:channelId});await refresh()}catch(e){error(e.message)}};
+$('ytstop').onclick=async()=>{if(!confirm('إيقاف الأتمتة وإنهاء البث الجاري؟'))return;try{await api('/api/youtube/stop','POST');await refresh()}catch(e){error(e.message)}};
+$('settingsform').onsubmit=async e=>{e.preventDefault();try{await api('/api/youtube/settings','POST',{name:'',privacy:$('privacy').value,title:$('titletemplate').value,description:$('desctemplate').value});settingsLoaded=false;await refresh()}catch(e){error(e.message)}};
+$('add').onsubmit=async e=>{e.preventDefault();try{await api('/api/accounts','POST',{username:$('username').value,token:$('token').value});$('username').value='';$('token').value='';await refresh()}catch(e){error(e.message)}};
 document.addEventListener('click',async e=>{const b=e.target.closest('button');if(!b)return;try{
-if(b.dataset.action==='token'){const t=prompt(`توكن جلسة تيك توك (sessionid) للحساب @${b.dataset.user} — يلزم للبثوث المقيدة بفئة عمرية.\nالصق قيمة sessionid أو كوكيز كاملة، أو اتركه فارغًا للحذف:`);if(t===null)return;await api(`/api/accounts/${encodeURIComponent(b.dataset.user)}/token`,'POST',{token:t});await refresh();return}
-if(b.dataset.action){if(b.dataset.action==='delete'&&!confirm('حذف الحساب من المراقبة؟'))return;await api(`/api/accounts/${encodeURIComponent(b.dataset.user)}/${b.dataset.action}`,'POST');await refresh()}
-if(b.dataset.file&&confirm('حذف التسجيل نهائيًا من التخزين؟')){await api('/api/files/'+encodeURIComponent(b.dataset.file),'DELETE');await refresh()}}catch(e){error(e.message)}});
-document.addEventListener('visibilitychange',()=>{if(!document.hidden)refresh()});window.addEventListener('online',refresh);window.addEventListener('pageshow',refresh);refresh();setInterval(refresh,5000);
+  if(b.dataset.action==='token'){const t=prompt('توكن جلسة تيك توك للحساب @'+b.dataset.user+' (فارغ للحذف):');if(t===null)return;await api('/api/accounts/'+encodeURIComponent(b.dataset.user)+'/token','POST',{token:t});await refresh();return}
+  if(b.dataset.action){if(b.dataset.action==='delete'&&!confirm('حذف الحساب؟'))return;await api('/api/accounts/'+encodeURIComponent(b.dataset.user)+'/'+b.dataset.action,'POST');await refresh()}
+}catch(e){error(e.message)}});
+$('reload').onclick=()=>refresh();
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)refresh()});
+refresh();setInterval(refresh,5000);
 </script></body></html>

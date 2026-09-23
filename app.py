@@ -1,120 +1,152 @@
-import os, re, json, time, threading, subprocess, shutil, secrets, logging
+"""TikTok Live Monitor → FFmpeg relay → YouTube RTMPS. No local recording."""
+import os, re, json, time, threading, shutil, secrets, logging
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from urllib.parse import urlparse
-from concurrent.futures import ThreadPoolExecutor
-from fastapi import FastAPI, Depends, HTTPException
+from fastapi import FastAPI, Depends, HTTPException, Request
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
-from fastapi.responses import HTMLResponse, FileResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel
 from curl_cffi import requests
 import tiktok_auth
+from ingest import hub, env_rtmp_destination, rtmp_configured, format_session_title, APP_VERSION, max_concurrent_relays
 
-ROOT=Path(os.getenv('DATA_DIR','/data/tiktok-recorder' if Path('/data').is_dir() else './storage')).resolve()
-ROOT.mkdir(parents=True,exist_ok=True)
-FILES=ROOT/'recordings'; FILES.mkdir(exist_ok=True)
+MSG=('تيك توك يحجب روابط البث لهذا الحساب (غرفة مقيدة بعمر 18+ أو جلسة تحتاج تحققًا)؛ '
+     'الصق كوكيز الجلسة الكامل في لوحة «توكن تيك توك» ثم أعد المحاولة')
+
+STORAGE_WAIT=max(0,float(os.getenv('STORAGE_WAIT_SECONDS','30')))
+def _mounted(path):
+    try:
+        with open('/proc/mounts','rb') as fh:
+            names={l.decode().split()[1] for l in fh.read().split(b'\n') if len(l.split())>=2}
+        return path in names
+    except OSError:return False
+
+DATA_DIR=os.getenv('DATA_DIR','').strip()
+if DATA_DIR:
+    ROOT=Path(DATA_DIR).resolve()
+else:
+    ROOT=Path('/data/tiktok-relay')
+    if Path('/data').is_dir():
+        deadline=time.monotonic()+STORAGE_WAIT
+        warned=False
+        while not _mounted('/data') and time.monotonic()<deadline:
+            if not warned:
+                logging.warning('awaiting the /data storage bucket before choosing the data root')
+                warned=True
+            time.sleep(2)
+        if not _mounted('/data'):
+            logging.warning('/data is not a mount after %.0fs — state may not survive a reboot', STORAGE_WAIT)
+        # Keep reading an older recorder folder if this Space already has one.
+        legacy=Path('/data/tiktok-recorder')
+        if (legacy/'youtube-api-state.json').exists() or (legacy/'tasks.json').exists():
+            ROOT=legacy
+    else:
+        logging.warning('no /data mount — using ./storage; YouTube journal and tokens will be lost on reboot')
+        ROOT=Path('./storage').resolve()
+try:
+    ROOT.mkdir(parents=True,exist_ok=True)
+except OSError as e:
+    logging.error('cannot create %s (%s) — starting read-only', ROOT, type(e).__name__)
+
+def _ensure_root():
+    try:
+        ROOT.mkdir(parents=True,exist_ok=True)
+        return True
+    except OSError:
+        return False
+
 TOKENS=ROOT/'tokens.json'
 tiktok_auth.configure(ROOT/'tiktok-tokens.json')
 PASSWORD=os.getenv('PASSWORD','')
 if not PASSWORD: raise RuntimeError('Set PASSWORD before starting the app')
 FFMPEG=os.getenv('FFMPEG_PATH') or shutil.which('ffmpeg')
 if not FFMPEG: raise RuntimeError('ffmpeg is required')
-MKVMERGE=os.getenv('MKVMERGE_PATH') or shutil.which('mkvmerge')
-FFPROBE=os.getenv('FFPROBE_PATH') or shutil.which('ffprobe')
-if not MKVMERGE or not FFPROBE: raise RuntimeError('mkvmerge and ffprobe are required')
-FINALIZE_LOCK=threading.Lock()
-INTERVAL=max(30,int(os.getenv('CHECK_INTERVAL','60')))
-SEGMENT=max(0,int(os.getenv('SEGMENT_SECONDS','0'))) # 0 = no scheduled split
-# 0 أو بدون قيمة = بلا حد. الحد الثابت (3) كان يمنع إضافة مذيعين ويقصّ الحسابات المحفوظة عند التشغيل.
+# ffprobe is optional: used only as a codec hint, never required to relay.
+FFPROBE=os.getenv('FFPROBE_PATH') or shutil.which('ffprobe') or ''
+
+INTERVAL=max(8,int(os.getenv('CHECK_INTERVAL','20')))
 _LIMIT=int(os.getenv('MAX_ACCOUNTS','0') or 0)
 MAX_ACCOUNTS=_LIMIT if _LIMIT>0 else None
-MIN_FREE_MB=int(os.getenv('MIN_FREE_MB','1024'))
-# SMART CLEANUP: guarantee free space for continuous broadcast
-KEEP_LAST_FILES=max(1,int(os.getenv('KEEP_LAST_FILES','2')))  # keep newest N files always
-ENSURE_FREE_MB=max(MIN_FREE_MB*2,int(os.getenv('ENSURE_FREE_MB','2048')))  # target free before/after finalize
-AUTO_DELETE_MKV=True  # never keep .mkv if .mp4 succeeded (user request)
-lock=threading.RLock(); tasks={}; events=[]; handles={}
+SOURCE_STALL_TIMEOUT=max(0.0,float(os.getenv('SOURCE_STALL_TIMEOUT') or os.getenv('YOUTUBE_SOURCE_STALL_SECONDS','12')))
+os.environ.setdefault('YOUTUBE_SOURCE_STALL_SECONDS',str(int(SOURCE_STALL_TIMEOUT) if SOURCE_STALL_TIMEOUT else 0))
+os.environ.setdefault('YOUTUBE_SCAN_SECONDS',os.getenv('CHECK_INTERVAL','20'))
+
+print('[BOOT] TikTok Live Monitor → Direct Relay → YouTube  version=%s CHECK_INTERVAL=%s SOURCE_STALL_TIMEOUT=%s rtmp=%s'%(APP_VERSION,INTERVAL,SOURCE_STALL_TIMEOUT,'yes' if rtmp_configured() else 'no'),flush=True)
+
+lock=threading.RLock(); tasks={}; events=[]
 security=HTTPBasic()
+_monitor_alive=threading.Event()
+_last_monitor_cycle=0.0
+_monitor_stop=threading.Event()
+_states=('OFFLINE','CHECKING','LIVE_DETECTED','STARTING','LIVE','STALLED','RECONNECTING','STOPPING','ERROR','BACKOFF')
+
 def auth(c:HTTPBasicCredentials=Depends(security)):
     if not (secrets.compare_digest(c.username.encode(),b'admin') and secrets.compare_digest(c.password.encode(),PASSWORD.encode())):
         raise HTTPException(401,'Unauthorized',headers={'WWW-Authenticate':'Basic'})
-app=FastAPI(dependencies=[Depends(auth)],docs_url=None,redoc_url=None,openapi_url=None)
+
+app=FastAPI(docs_url=None,redoc_url=None,openapi_url=None)
+
+@app.middleware('http')
+async def _auth_mw(request:Request,call_next):
+    # /health is public so the container/orchestrator can probe liveness without secrets.
+    if request.url.path in ('/health','/healthz'):
+        return await call_next(request)
+    header=request.headers.get('authorization') or ''
+    if header.lower().startswith('basic '):
+        import base64
+        try:
+            raw=base64.b64decode(header.split(None,1)[1]).decode()
+            user,sep,pw=raw.partition(':')
+            if sep and secrets.compare_digest(user.encode(),b'admin') and secrets.compare_digest(pw.encode(),PASSWORD.encode()):
+                return await call_next(request)
+        except Exception:
+            pass
+    return JSONResponse({'detail':'Unauthorized'},status_code=401,headers={'WWW-Authenticate':'Basic'})
+
 def log(user,msg):
     with lock:
         events.append({'time':time.strftime('%H:%M:%S'),'user':user,'message':msg})
-        del events[:-200]
+        del events[:-100]
+
 def update(user,**kw):
-    with lock: tasks[user].update(kw)
+    with lock:
+        if user in tasks: tasks[user].update(kw)
+
+_failure_notes={}
+def throttle_failure(user,msg,now=None):
+    now=time.monotonic() if now is None else now
+    st=_failure_notes.get(user)
+    if st and st['msg']==msg and now-st['at']<120:
+        st['suppressed']+=1;return None
+    out=msg+((' (كُتمت %d رسالة مطابقة خلال آخر دقيقتين)'%st['suppressed']) if st and st['suppressed'] else '')
+    _failure_notes[user]={'msg':msg,'at':now,'suppressed':0}
+    return out
+
 def save():
     with lock:
         tmp=ROOT/'tasks.tmp';tmp.write_text(json.dumps({u:t['enabled'] for u,t in tasks.items()}));tmp.replace(ROOT/'tasks.json')
 
-def smart_cleanup(reason="periodic"):
-    """Intelligent deletion: always keep KEEP_LAST_FILES newest, delete oldest until ENSURE_FREE_MB is free.
-    Never touches .partial. files (currently recording/finalizing). Deletes .mkv first if MP4 exists."""
-    try:
-        # Never delete partial files
-        all_completed = [p for p in FILES.iterdir() if p.is_file() and '.partial.' not in p.name and p.suffix in ('.mp4','.ts','.mkv','.flv') and p.name != '.gitkeep']
-        if not all_completed:
-            return 0
-        # Sort by mtime: newest first
-        all_completed.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-        # Always keep newest KEEP_LAST_FILES
-        keep = set(all_completed[:KEEP_LAST_FILES])
-        candidates = all_completed[KEEP_LAST_FILES:]  # oldest first will be at end, but we iterate oldest first for deletion
-        candidates.sort(key=lambda p: p.stat().st_mtime)  # oldest first
-        freed=0
-        deleted=[]
-        # Phase 1: delete .mkv files that have a corresponding .mp4 (redundant) - user requested no mkv
-        if AUTO_DELETE_MKV:
-            for p in list(candidates):
-                if p.suffix == '.mkv':
-                    # if same stem has mp4, it's redundant
-                    stem = p.stem
-                    # stem may be like user_20260917_... - check if any mp4 with similar prefix exists in keep or candidates
-                    # simpler: just delete all mkv older than keep
-                    try:
-                        sz=p.stat().st_size
-                        p.unlink()
-                        freed+=sz
-                        deleted.append(p.name)
-                        candidates.remove(p)
-                    except OSError:
-                        pass
-            # also check keep set for mkv that have mp4 equivalent? Keep as is if user wants to keep 2 newest mkv? but user said no need mkv
-            for p in list(keep):
-                if p.suffix == '.mkv':
-                    # if there's an mp4 with same date prefix, delete mkv even from keep? But respect KEEP_LAST_FILES: keep mp4 instead
-                    # Find if there's a newer mp4 that covers same period - just keep it for now, but log
-                    pass
+def cleanup_entry(user):
+    _stop_direct(user, 'delete')
+    with lock:
+        tasks.pop(user,None)
+        _tokens.pop(user,None)
+        try:save_tokens()
+        except OSError:pass
+    try:youtube.destinations.pop(user,None)
+    except Exception:pass
+    with _observation_guard:
+        _observation_cache.pop(user,None)
+        _observation_locks.pop(user,None)
+    log(user,'[MONITOR] @%s removed'%user)
+    return None
 
-        # Phase 2: ensure free space
-        free_mb = shutil.disk_usage(FILES).free / (1024*1024)
-        # Also consider if total size of completed files > 80% of disk, proactively clean
-        for p in candidates:
-            if free_mb >= ENSURE_FREE_MB:
-                break
-            try:
-                sz=p.stat().st_size
-                p.unlink()
-                freed+=sz
-                free_mb += sz/(1024*1024)
-                deleted.append(p.name)
-            except OSError:
-                continue
-        if deleted:
-            log('system', f'تنظيف ذكي ({reason}): حذف {len(deleted)} ملف قديم لتوفير {round(freed/1048576,1)}MB — ضمنا {int(free_mb)}MB فراغ للبث المستمر (احتفظنا بآخر {KEEP_LAST_FILES})')
-        return len(deleted)
-    except Exception as e:
-        log('system', f'تعذر التنظيف الذكي: {type(e).__name__}')
-        return 0
-# TikTok session tokens (sessionid) — required for age-restricted (18+) lives.
-# Stored per account; a global fallback can be set via the TIKTOK_SESSIONID secret.
 _tokens={}
 def load_tokens():
     global _tokens
     try:_tokens=json.loads(TOKENS.read_text())
     except (FileNotFoundError,ValueError,OSError):_tokens={}
-    # One-way migration so tokens saved by earlier versions gain expiry tracking.
     for u,t in list(_tokens.items()):
         try:
             if t and t.strip():tiktok_auth.save(u,t)
@@ -128,76 +160,134 @@ def set_token(user,token):
         if token:
             _tokens[user]=token
             try:tiktok_auth.save(user,token)
-            except ValueError:pass   # keep the raw value; the UI reports format problems separately
+            except ValueError:pass
         else:
             _tokens.pop(user,None)
             tiktok_auth.delete(user)
         save_tokens()
 def get_token(user):
     with lock:return _tokens.get(user) or os.getenv('TIKTOK_SESSIONID','').strip()
-def tiktok_headers(user):
-    # Accepts a bare sessionid value or a full cookie string. Never logged or echoed back.
-    # tiktok_auth expands it to the cookie set TikTok's own web client sends for
-    # age-restricted rooms: sessionid + sessionid_ss + sid_tt + tt-target-idc.
-    tok=get_token(user) if user else ''
+def _cookie_headers(tok):
     if not tok:return {}
     sessionid,pairs=tiktok_auth.parse_token(tok)
     if not sessionid:return {}
     return {'Cookie':'; '.join('%s=%s'%(k,v) for k,v in pairs.items())}
+def tiktok_headers(user):
+    return _cookie_headers(get_token(user) if user else '')
 def clean_user(raw):
     raw=raw.strip()
     if raw.startswith('https://'):
         p=urlparse(raw)
         if p.hostname not in ('www.tiktok.com','tiktok.com','vm.tiktok.com','vt.tiktok.com'):raise ValueError('الرابط يجب أن يكون من TikTok')
-        # Only direct profile/live URLs: avoids following arbitrary redirects server-side.
         m=re.fullmatch(r'/@([\w.]{1,32})(?:/live)?/?',p.path)
         if not m:raise ValueError('استخدم اسم الحساب أو رابطه الكامل، وليس رابط المشاركة المختصر')
         raw=m.group(1)
     raw=raw.lstrip('@')
     if not re.fullmatch(r'[A-Za-z0-9_.]{1,32}',raw):raise ValueError('اسم حساب غير صالح')
     return raw.lower()
+
 def get_json(url,params,user=None):
-    r=requests.get(url,params=params,impersonate='chrome',headers={'Referer':'https://www.tiktok.com/',**tiktok_headers(user)},timeout=20)
-    r.raise_for_status();return r.json()
+    tok=get_token(user) if user else ''
+    try:
+        r=requests.get(url,params=params,impersonate='chrome',headers={'Referer':'https://www.tiktok.com/',**_cookie_headers(tok)},timeout=20)
+        r.raise_for_status();return r.json()
+    except Exception as e:
+        status=0
+        resp=getattr(e,'response',None)
+        for cand in (getattr(resp,'status_code',None),getattr(e,'status_code',None)):
+            try:cand=int(cand)
+            except (TypeError,ValueError):continue
+            if 100<=cand<600:status=cand;break
+        if status in (401,403):
+            _env=os.getenv('TIKTOK_SESSIONID','').strip()
+            if user and _env and _env!=tok:
+                try:
+                    r=requests.get(url,params=params,impersonate='chrome',headers={'Referer':'https://www.tiktok.com/',**_cookie_headers(_env)},timeout=20)
+                    r.raise_for_status();return r.json()
+                except Exception:pass
+            if user:
+                try:
+                    r=requests.get(url,params=params,impersonate='chrome',headers={'Referer':'https://www.tiktok.com/'},timeout=20)
+                    r.raise_for_status()
+                    _j=r.json()
+                    _live=(_j.get('data') or {}).get('liveRoom') or {}
+                    if _live.get('status') in (2,'2'):
+                        _blocks=[_live[k] for k in ('streamData','hevcStreamData') if isinstance(_live.get(k),dict)]
+                        if not rank_sources({'blocks':_blocks}):pass
+                        else:return _j
+                    else:return _j
+                except Exception:pass
+            raise RuntimeError('تيك توك رفض الجلسة (%s) — توكن sessionid منتهٍ أو لا يغطي هذا الحساب؛ حدّثه من لوحة التوكن'%status) from None
+        if status==404:
+            raise RuntimeError('تيك توك لا يعرف هذا الحساب (404) — تحقق من اسم المستخدم') from None
+        if status==429:
+            raise RuntimeError('تيك توك حدّ الطلبات مؤقتًا (429)؛ سيُعاد المحاولة في الدورة التالية') from None
+        if 500<=status<600:
+            raise RuntimeError('تيك توك أعاد %s؛ سيُعاد المحاولة لاحقًا'%status) from None
+        raise RuntimeError('تعذر الوصول إلى تيك توك (%s%s)'%(type(e).__name__,'، HTTP '+str(status) if status else '')) from None
+
 _observation_cache={}
 _observation_locks={}
 _observation_guard=threading.Lock()
-def observe_session(user):
+
+def _as_dict(x):
+    return x if isinstance(x, dict) else {}
+
+def _offline_obs(room='', nickname='', live_title=''):
+    rid=str(room or '')
+    if not rid.isdigit() or rid=='0':rid=''
+    return {'status':'offline','room_id':rid,'sources':[],'nickname':nickname or '','live_title':live_title or ''}
+
+def observe_session(user,force=False):
     with _observation_guard:guard=_observation_locks.setdefault(user,threading.Lock())
     with guard:
         cached=_observation_cache.get(user)
-        if cached and time.monotonic()-cached[0]<15:return cached[1]
+        if cached and not force and time.monotonic()-cached[0]<15:return cached[1]
         result=_observe_session(user)
         _observation_cache[user]=(time.monotonic(),result)
         return result
 
 def _observe_session(user):
-    j=get_json('https://www.tiktok.com/api-live/user/room',{'aid':1988,'uniqueId':user,'sourceType':54,'staleTime':0},user)
-    d=j.get('data',{});live=d.get('liveRoom',{});status=live.get('status');person=d.get('user',{})
-    room=str(person.get('roomId') or person.get('room_id') or '')
-    nickname=str(person.get('nickname') or '').strip()
+    """TikTok room lookup. Null liveRoom/user/data must be Offline, not a crash.
+
+    Production 67c9415: several accounts returned liveRoom=null. `.get` on None
+    became AttributeError and the monitor stored the generic 'فشل طلب بيانات البث'
+    even while one relay was healthy.
+    """
+    j=_as_dict(get_json('https://www.tiktok.com/api-live/user/room',{'aid':1988,'uniqueId':user,'sourceType':54,'staleTime':0},user))
+    d=_as_dict(j.get('data')); live=_as_dict(d.get('liveRoom')); person=_as_dict(d.get('user'))
+    status=live.get('status')
+    room=str(person.get('roomId') or person.get('room_id') or live.get('roomId') or live.get('room_id') or '')
+    nickname=str(person.get('nickname') or live.get('nickname') or '').strip()
     live_title=str(live.get('title') or '').strip()
-    if status in (4,'4'):return {'status':'offline','room_id':room,'sources':[],'nickname':nickname,'live_title':live_title}
+    if status in (4,'4') or (not live and (not room or room=='0')):
+        return _offline_obs(room, nickname, live_title)
     blocks=[live[k] for k in ('streamData','hevcStreamData') if isinstance(live.get(k),dict)]
     sources=rank_sources({'blocks':blocks}) if status in (2,'2') else []
-    # Live but every stream block is empty: the classic age-restricted (18+) shape.
     if status in (2,'2') and not sources and tiktok_auth.classify_restriction(j):
         raise RuntimeError(MSG)
     if not room or room=='0':
-        r=requests.get(f'https://www.tiktok.com/@{user}/live',impersonate='chrome',headers={'Referer':'https://www.tiktok.com/',**tiktok_headers(user)},timeout=20)
-        r.raise_for_status();m=re.search(r'"roomId"\s*:\s*"(\d+)"',r.text)
-        room=m.group(1) if m else ''
-    if not room.isdigit() or room=='0':raise RuntimeError('تعذر تحديد معرّف جلسة البث؛ لن ننشئ حدث يوتيوب بالتخمين')
+        try:
+            r=requests.get(f'https://www.tiktok.com/@{user}/live',impersonate='chrome',headers={'Referer':'https://www.tiktok.com/',**tiktok_headers(user)},timeout=20)
+            r.raise_for_status()
+            m=re.search(r'\"roomId\"\s*:\s*\"(\d+)\"',r.text)
+            room=m.group(1) if m else ''
+        except Exception:
+            room=room if str(room).isdigit() else ''
+    if not room.isdigit() or room=='0':
+        if status not in (2,'2'):
+            return _offline_obs('', nickname, live_title)
+        raise RuntimeError('تعذر تحديد معرّف جلسة البث؛ لن ننشئ حدث يوتيوب بالتخمين')
     if not sources:
-        j=get_json('https://webcast.tiktok.com/webcast/room/info/',{'aid':1988,'room_id':room},user)
-        info=j.get('data',{});status=info.get('status');owner=info.get('owner') or {}
+        j=_as_dict(get_json('https://webcast.tiktok.com/webcast/room/info/',{'aid':1988,'room_id':room},user))
+        info=_as_dict(j.get('data')); status=info.get('status'); owner=_as_dict(info.get('owner'))
         nickname=str(owner.get('nickname') or '').strip() or nickname
         live_title=str(info.get('title') or '').strip() or live_title
-        if status in (4,'4'):return {'status':'offline','room_id':room,'sources':[],'nickname':nickname,'live_title':live_title}
+        if status in (4,'4'):return _offline_obs(room, nickname, live_title)
         if status not in (2,'2'):
             if tiktok_auth.classify_restriction(j):raise RuntimeError(MSG)
             raise RuntimeError('حالة تيك توك غير مؤكدة؛ لا نعتبرها انتهاء للبث')
-        sources=rank_sources(info.get('stream_url') or {})
+        sources=rank_sources(_as_dict(info.get('stream_url')))
         if not sources and tiktok_auth.classify_restriction(j):raise RuntimeError(MSG)
     return {'status':'live','room_id':room,'sources':sources,'nickname':nickname,'live_title':live_title}
 
@@ -207,21 +297,67 @@ def extract(user):
     if not observed['sources']:raise RuntimeError('البث مباشر لكن روابط الفيديو غير متاحة — '+MSG)
     return observed['sources']
 
+def source_brief(item):
+    """Human label with no URL/token: 'origin 1080p H264'."""
+    q=str(item.get('quality_name') or (str(item.get('label') or '').split('·')[0]) or 'src').strip()
+    q=re.sub(r'\s+','',q) or 'src'
+    res=str(item.get('resolution') or '')
+    nums=[int(n) for n in re.findall(r'\d+',res)]
+    pretty=''
+    if len(nums)>=2:
+        h=max(nums[0],nums[1])
+        pretty='%dp'%h if h>=144 else '%sx%s'%(nums[0],nums[1])
+    elif nums:
+        pretty='%dp'%nums[0]
+    codec=str(item.get('codec') or '').strip().lower()
+    if any(k in codec for k in ('h264','avc')):codec='H264'
+    elif any(k in codec for k in ('h265','hevc','hvc1')):codec='HEVC'
+    else:codec=codec.upper() or ''
+    media=str(item.get('media') or '').upper()
+    parts=[q]
+    if pretty:parts.append(pretty)
+    if codec:parts.append(codec)
+    if media and media!='FLV':parts.append(media)
+    return ' '.join(parts)
+
 def rank_sources(source):
+    """Every usable pull URL, ranked for *relay*, not for archive quality.
+
+    Priority: (1) actually relayable, (2) YouTube-compatible codec, (3) quality,
+    (4) sane bitrate. H264 is preferred over HEVC of the same session because
+    YouTube ingest + stream-copy is H264; HEVC is kept as a fallback, never dropped.
+    """
     candidates=[]
-    priorities={'origin':100,'original':100,'origion':100,'uhd':90,'uhd_60':95,'hd_60':75,'full_hd1':90,'full_hd':90,'hd1':70,'hd':70,'sd2':40,'sd':40,'sd1':30,'ld':20}
-    def add(url,label,params=None,assumed=False):
-        if not isinstance(url,str) or not url.startswith('https://') or '.m3u8' in url:return
+    priorities={'origin':100,'original':100,'origion':100,'uhd':90,'uhd_60':95,'hd_60':75,
+                'full_hd1':90,'full_hd':90,'hd1':70,'hd':70,'hd5':65,'sd2':40,'sd':40,'sd1':30,'ld':20,'ld5':15}
+    def add(url,label,media,params=None,assumed=False):
+        if not isinstance(url,str) or not url.startswith('https://'):return
         if str(label).lower() in ('ao','audio','audio_only'):return
         params=params or {};res=str(params.get('resolution',''))
         nums=re.findall(r'\d+',res)
-        pixels=int(nums[0])*int(nums[1]) if len(nums)>1 else (int(nums[0])**2 if nums else 0)
-        try:rate=float(params.get('vbitrate') or 0)
+        width=int(nums[0]) if nums else 0
+        height=int(nums[1]) if len(nums)>1 else 0
+        pixels=width*height if height else (width*width if width else 0)
+        try:rate=float(params.get('vbitrate') or params.get('bitrate') or 0)
         except (ValueError,TypeError):rate=0
         quality=priorities.get(str(label).lower(),50)
-        # Explicit original labels first; use declared dimensions/rate when supplied.
-        score=(quality==100, pixels,rate,quality,not assumed)
-        candidates.append({'url':url,'label':str(label)+((' · '+res) if res else '')+' · '+str(params.get('VCodec') or params.get('v_codec') or 'غير محدد'),'score':score})
+        codec=str(params.get('VCodec') or params.get('v_codec') or params.get('codec') or '')
+        cl=codec.lower()
+        h264=any(k in cl for k in ('h264','avc'))
+        hevc=any(k in cl for k in ('h265','hevc','hvc1'))
+        # FLV is the pipe we control; HLS is a fallback (FFmpeg fetches it itself).
+        flv=1 if media=='flv' else 0
+        # Compatible copy path first — never assume HEVC is "better" because it is sharper.
+        compat=2 if h264 else (1 if not hevc else 0)
+        # Extreme bitrates often stall FFmpeg/YouTube on small hosts.
+        rate_score=rate if rate<=6500 else max(0,13000-rate)
+        score=(flv, compat, quality, pixels, rate_score, not assumed)
+        item={'url':url,'media':media,'codec':codec,'quality_name':str(label),
+              'resolution':res,'width':width,'height':height,'bitrate':rate,
+              'label':str(label)+((' · '+res) if res else '')+' · '+(codec or 'غير محدد')+((' · '+media.upper()) if media!='flv' else ''),
+              'score':score}
+        item['brief']=source_brief(item)
+        candidates.append(item)
     blocks=list(source.get('blocks',[]))
     if source.get('live_core_sdk_data'):blocks.append(source['live_core_sdk_data'])
     for block in blocks:
@@ -234,160 +370,174 @@ def rank_sources(source):
                     params=main.get('sdk_params') or {}
                     if isinstance(params,str):params=json.loads(params)
                 except (ValueError,TypeError):params={}
-                add(main.get('flv'),quality,params)
+                add(main.get('flv'),quality,'flv',params)
+                add(main.get('hls'),quality,'hls',params)
         except (KeyError,TypeError,ValueError):pass
     for quality,url in (source.get('flv_pull_url') or {}).items():
         try:params=json.loads((source.get('flv_pull_url_params') or {}).get(quality) or '{}')
         except (ValueError,TypeError):params={}
-        add(url,quality,params)
-    # Do not assume the generic pull URL is the original feed.
-    add(source.get('rtmp_pull_url'),'غير مصنفة',assumed=True)
+        add(url,quality,'flv',params)
+    for quality,url in (source.get('hls_pull_url') or {}).items():
+        add(url,quality,'hls')
+    add(source.get('rtmp_pull_url'),'غير مصنفة','flv',assumed=True)
     result=[];seen=set()
     for item in sorted(candidates,key=lambda c:c['score'],reverse=True):
         if item['url'] not in seen:result.append(item);seen.add(item['url'])
     return result
 
 from youtube_manager import ManagedYouTube
+from relay import Sender, SourceStalled, RelayStartError
+from flv_bridge import FormatChanged
 def enabled_accounts():
     with lock:return [u for u,t in tasks.items() if t.get('enabled')]
 youtube=ManagedYouTube(FFMPEG,observe_session,log,enabled_accounts,ROOT/'youtube-api-state.json',headers_for=tiktok_headers)
+if FFPROBE:
+    youtube.ffprobe=FFPROBE
 
-class FLVWriter:
-    """Write complete FLV tags only; arbitrary network chunk boundaries are not packet boundaries."""
-    def __init__(self,out):self.out=out;self.buf=bytearray();self.header=False;self.written=0
-    def feed(self,chunk):
-        self.buf.extend(chunk)
-        if not self.header:
-            if len(self.buf)<9:return
-            if self.buf[:3]!=b'FLV':raise RuntimeError('المصدر لا يعيد FLV صالحًا')
-            size=int.from_bytes(self.buf[5:9],'big')+4
-            if not 13<=size<=1048576:raise RuntimeError('ترويسة FLV غير صالحة')
-            if len(self.buf)<size:return
-            self.out.write(self.buf[:size]);del self.buf[:size];self.written+=size;self.header=True
-        while len(self.buf)>=11:
-            size=11+int.from_bytes(self.buf[1:4],'big')+4
-            if len(self.buf)<size:break
-            self.out.write(self.buf[:size]);del self.buf[:size];self.written+=size
+_direct_handles={}  # user -> {thread,stop,sender}
+_direct_backoff={}
+_direct_unstable={}
+_direct_guard=threading.RLock()
 
-def inspect_media(path):
-    r=subprocess.run([FFPROBE,'-v','error','-show_streams','-of','json',str(path)],capture_output=True,text=True,timeout=60)
-    if r.returncode:raise RuntimeError('تعذر فحص بيانات الفيديو')
-    streams=json.loads(r.stdout).get('streams',[])
-    video=next((x for x in streams if x.get('codec_type')=='video' and x.get('width',0)>0),None)
-    if not video:raise RuntimeError('لم يوجد مسار فيديو صالح')
-    return video
+def _oauth_automation_on():
+    try:return bool(youtube.journal.read().get('enabled'))
+    except Exception:return False
 
-def finalize(raw,stem,user):
-    mkv=FILES/(stem+'.partial.mkv');mp4=FILES/(stem+'.partial.mp4')
-    # SMART: ensure space before heavy remux (needs ~2x file size temporarily)
-    smart_cleanup(reason="قبل البناء")
-    # Serialize remuxes: recording threads continue, but concurrent disk copies are limited.
-    with FINALIZE_LOCK:
-        # Double-check free after waiting for lock
-        if shutil.disk_usage(FILES).free < ENSURE_FREE_MB*1024*1024:
-            smart_cleanup(reason="قبل البناء - طارئ")
-        r=subprocess.run([MKVMERGE,'-o',str(mkv),str(raw)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=3600)
-        if r.returncode not in (0,1) or not mkv.exists():raise RuntimeError('تعذر تغليف FLV إلى MKV؛ احتفظنا بالأصل')
-        info=inspect_media(mkv)
-        codec_args=['-tag:v','hvc1'] if info.get('codec_name')=='hevc' else []
-        r=subprocess.run([FFMPEG,'-v','error','-y','-i',str(mkv),'-map','0:v:0','-map','0:a:0?','-c','copy',*codec_args,str(mp4)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=3600)
-        if r.returncode==0 and mp4.exists() and mp4.stat().st_size>20000:
-            measured=inspect_media(mp4)
-            mp4.replace(FILES/(stem+'.mp4'));mkv.unlink(missing_ok=True);raw.unlink(missing_ok=True)
-            quality=f"{measured['width']}×{measured['height']} · {measured.get('codec_name','')}"
-            if user in tasks:update(user,quality=quality)
-            log(user,'تم حفظ MP4 دون إعادة ترميز؛ قياس الملف: '+quality+' (ليس فحص فك ترميز كاملًا)')
-            # SMART: never keep mkv if mp4 succeeded (user request)
-            # Already deleted mkv above. Also ensure we keep only KEEP_LAST_FILES
-            smart_cleanup(reason="بعد البناء")
-        else:
-            mp4.unlink(missing_ok=True)
-            # If mp4 failed but mkv succeeded, keep mkv but user said no need mkv for youtube. Keep mkv only as fallback
-            # To respect request "ماله داعي نحفظ بث اليوتيوب الي امتداده mkv" -> delete mkv if we prefer mp4 only? Keep mkv only if mp4 failed
-            if AUTO_DELETE_MKV and mkv.exists() and mkv.stat().st_size < 50*1024*1024:
-                # small mkv with no mp4? Keep it but log
-                pass
-            mkv.replace(FILES/(stem+'.mkv'));raw.unlink(missing_ok=True)
-            log(user,'تعذر MP4؛ تم حفظ MKV صالح حسب فحص المسارات')
-            smart_cleanup(reason="بعد بناء MKV")
-
-def record(user,candidate,stop):
-    # SMART: pre-check and clean before starting new segment
-    if shutil.disk_usage(FILES).free < ENSURE_FREE_MB*1024*1024:
-        smart_cleanup(reason="قبل التسجيل")
-    if shutil.disk_usage(FILES).free < MIN_FREE_MB*1024**2:
-        raise RuntimeError('مساحة نظام الملفات منخفضة — تم التنظيف الذكي وما زالت ممتلئة')
-    stem=f'{user}_{time.strftime("%Y%m%d_%H%M%S")}_{secrets.token_hex(2)}'
-    raw=FILES/(stem+'.partial.flv');start=time.monotonic();last_update=start
-    if user in tasks:update(user,status='جاري الاتصال',quality='مصدر: '+candidate['label'],received_mb=0,elapsed_seconds=0)
-    response=requests.get(candidate['url'],impersonate='chrome',headers={'Referer':'https://www.tiktok.com/',**tiktok_headers(user)},stream=True,timeout=20)
+def _stop_direct(user, reason='stop'):
+    with _direct_guard:
+        h=_direct_handles.pop(user, None)
+    if not h:return
+    h['stop'].set()
     try:
-        response.raise_for_status()
-        with open(raw,'wb') as out:
-            writer=FLVWriter(out)
-            try:
-                for chunk in response.iter_content():
-                    if stop.is_set() or (SEGMENT and time.monotonic()-start>=SEGMENT):break
-                    if chunk:writer.feed(chunk)
-                    if time.monotonic()-last_update>=2:
-                        out.flush();last_update=time.monotonic()
-                        if user in tasks:update(user,status='تسجيل — وصول بيانات',received_mb=round(writer.written/1048576,1),elapsed_seconds=int(last_update-start))
-                        if shutil.disk_usage(FILES).free<MIN_FREE_MB*1024**2:
-                            log(user,'انخفاض المساحة؛ إنهاء الملف');break
-            except Exception as e:
-                log(user,'انقطع استقبال المصدر؛ محاولة حفظ البيانات المكتملة ('+type(e).__name__+')')
-            out.flush()
-    finally:response.close()
-    if not raw.exists() or raw.stat().st_size<20000:
-        raw.unlink(missing_ok=True);raise RuntimeError('لم تصل بيانات فيديو كافية')
-    if user in tasks:update(user,status='تجهيز الملف — قد يستغرق وقتًا للبث الطويل')
-    try:finalize(raw,stem,user)
-    except Exception:
-        # Keep the complete-tag raw recording for manual recovery, never silently delete it.
-        if raw.exists():raw.replace(FILES/(stem+'.recovery.flv'))
-        log(user,'فشل التجهيز؛ احتفظنا بملف recovery.flv للتنزيل والاستعادة')
-        raise RuntimeError('فشل تجهيز المصدر؛ سيجرب مصدرًا آخر')
+        if h.get('sender'):h['sender'].terminate()
+    except Exception:pass
+    th=h.get('thread')
+    if th and th.is_alive():
+        th.join(timeout=4)
+        if th.is_alive():
+            try:h['sender'].terminate()
+            except Exception:pass
+    hub.release(user, 'direct')
+    log(user, '[RELAY] @%s stopping (%s)'%(user, reason))
+    log(user, '[CLEANUP] @%s complete'%user)
 
-def worker(user,stop):
-    failures=0
-    while not stop.is_set():
-        # periodic smart check every loop
-        if failures==0:
-            # don't spam cleanup every 30s, check free occasionally
-            if shutil.disk_usage(FILES).free < ENSURE_FREE_MB*1024*1024:
-                smart_cleanup(reason="دوري")
-        try:
-            update(user,status='فحص البث')
-            urls=extract(user)
-            if not urls:
-                update(user,status='البث منتهٍ');stop.wait(INTERVAL);continue
-            update(user,status='جاري الاتصال بمصدر الفيديو');ok=False
-            for url in urls:
-                if stop.is_set():break
-                try:record(user,url,stop);ok=True;break
-                except Exception:log(user,'فشل مصدر الفيديو؛ تجربة مصدر آخر إن توفر')
-            if not ok and not stop.is_set():raise RuntimeError('فشلت مصادر الفيديو؛ إعادة المحاولة لاحقًا')
-            failures=0
-            if not stop.is_set():stop.wait(2)
-        except Exception as e:
-            failures+=1
-            # Never display exception URLs/tokens.
-            msg=str(e) if isinstance(e,RuntimeError) else 'فشل طلب بيانات البث أو التسجيل (ليس تأكيدًا أن الحساب غير مباشر)'
-            update(user,status='انتظار إعادة المحاولة');log(user,msg)
-            stop.wait(min(300,INTERVAL*failures))
-    update(user,status='متوقف')
-def start(user):
-    with lock:
-        if user in handles and handles[user]['thread'].is_alive():return
-        stop=threading.Event();thread=threading.Thread(target=worker,args=(user,stop),daemon=True)
-        handles[user]={'stop':stop,'thread':thread,'process':None};thread.start()
+def _direct_loop(user, dest, stop):
+    """TikTok → FFmpeg → RTMPS without requiring OAuth. One session at a time."""
+    sender=Sender(FFMPEG, log, tiktok_headers)
+    if FFPROBE:
+        try:sender.set_probe(youtube.codec_probe)
+        except Exception:pass
+    hub.update(user, sender=sender, thread=threading.current_thread())
+    with _direct_guard:
+        if user in _direct_handles:_direct_handles[user]['sender']=sender
+    room=''
+    try:
+        while not stop.is_set() and not _monitor_stop.is_set():
+            try:
+                obs=observe_session(user, force=True)
+            except Exception as e:
+                msg=str(e) if isinstance(e,RuntimeError) else type(e).__name__
+                log(user,'[MONITOR] @%s observe failed during relay: %s'%(user, msg[:120]))
+                if stop.wait(min(30, _direct_backoff.get(user, 2))):return
+                continue
+            if obs.get('status')!='live':
+                log(user,'[MONITOR] @%s OFFLINE'%user)
+                return
+            if room and obs.get('room_id') and obs['room_id']!=room:
+                log(user,'[MONITOR] @%s room changed; clean source transition'%user)
+                _direct_unstable.pop(user, None)
+            room=str(obs.get('room_id') or room)
+            name=str(obs.get('nickname') or user)
+            title, date, tm=format_session_title(name)
+            hub.update(user, room_id=room, title=title)
+            if _oauth_automation_on():
+                pass
+            else:
+                log(user,'[RELAY] metadata automation unavailable — title would be %s; video continues via RTMPS'%title)
+            sources=list(obs.get('sources') or [])
+            bad=_direct_unstable.get(user) or set()
+            ordered=[c for c in sources if (c.get('brief') or c.get('label')) not in bad]+[c for c in sources if (c.get('brief') or c.get('label')) in bad]
+            if not ordered:
+                log(user,'[SOURCE] @%s no sources; waiting'%user)
+                if stop.wait(3):return
+                continue
+            log(user,'[SOURCE] @%s selecting source'%user)
+            sent=False
+            for cand in ordered:
+                if stop.is_set():return
+                brief=cand.get('brief') or cand.get('label') or 'src'
+                log(user,'[SOURCE] @%s selected %s'%(user, brief))
+                tagged={**cand,'user':user}
+                try:
+                    log(user,'[RELAY] @%s starting'%user)
+                    update(user, state='LIVE', source=brief, codec=cand.get('codec') or '', quality=cand.get('resolution') or '')
+                    ok=sender.send(user, tagged, dest, stop)
+                    sent=bool(ok)
+                    if sent:break
+                except RelayStartError as e:
+                    log(user,'[SOURCE] @%s source %s unstable (start failed)'%(user, brief))
+                    _direct_unstable.setdefault(user,set()).add(brief)
+                    log(user,'[SOURCE] @%s trying fallback'%user)
+                    continue
+                except SourceStalled as e:
+                    log(user,'[WATCHDOG] @%s data stalled'%user)
+                    _direct_unstable.setdefault(user,set()).add(brief)
+                    update(user, state='STALLED', last_error='source stalled')
+                    log(user,'[SOURCE] @%s trying fallback'%user)
+                    continue
+                except FormatChanged:
+                    log(user,'[SOURCE] @%s format changed; reconnect'%user)
+                    sent=True
+                    break
+                except Exception as e:
+                    log(user,'[RELAY] @%s error %s'%(user, type(e).__name__))
+                    continue
+            wait=2 if sent else min(60, max(2, (_direct_backoff.get(user,2))*2))
+            _direct_backoff[user]=2 if sent else wait
+            if stop.wait(wait):return
+    finally:
+        try:sender.terminate()
+        except Exception:pass
+        hub.release(user,'direct')
+        with _direct_guard:_direct_handles.pop(user, None)
+        log(user,'[MONITOR] @%s waiting'%user)
+
+def _maybe_start_direct(user, obs):
+    """Start RTMPS relay when OAuth automation is off but an ingest destination exists."""
+    if _oauth_automation_on():
+        return
+    dest=env_rtmp_destination()
+    if not dest:
+        update(user, youtube_status='no destination (set YOUTUBE_RTMP_URL + YOUTUBE_STREAM_KEY or enable OAuth)')
+        return
+    if hub.busy(user):
+        return
+    # One env stream key = one publisher. Do not collide.
+    if hub.env_key_busy():
+        update(user, state='BACKOFF', status='وجهة RTMPS مشغولة بمذيع آخر (مفتاح واحد)')
+        log(user,'[RELAY] @%s waiting: single env stream key already in use'%user)
+        return
+    if hub.at_capacity(except_user=user):
+        update(user, state='BACKOFF', status='بلغنا حد MAX_CONCURRENT_RELAYS')
+        log(user,'[RELAY] @%s waiting: at MAX_CONCURRENT_RELAYS=%d'%(user, max_concurrent_relays()))
+        return
+    stop=threading.Event()
+    title=format_session_title(obs.get('nickname') or user)[0]
+    if not hub.occupy(user,'direct', room_id=obs.get('room_id') or '', title=title):
+        return
+    th=threading.Thread(target=_direct_loop, args=(user, dest, stop), daemon=True, name='direct-'+user)
+    hub.update(user, thread=th, stop=stop)
+    with _direct_guard:
+        _direct_handles[user]={'thread':th,'stop':stop,'sender':None}
+    log(user,'[RELAY] @%s starting (env RTMPS, OAuth not required)'%user)
+    update(user, state='STARTING', status='بدء Relay')
+    th.start()
+
 class Account(BaseModel):
     username:str
     token:str=''
 class TokenBody(BaseModel):
     token:str=''
-@app.get('/',response_class=HTMLResponse)
-def index():return Path(__file__).with_name('index.html').read_text()
 class YouTubeStart(BaseModel):
     channel_id:str
 class YouTubeSettings(BaseModel):
@@ -395,6 +545,222 @@ class YouTubeSettings(BaseModel):
     privacy:str
     title:str
     description:str
+    send_mode:str='auto'
+
+def _blank_task():
+    return {'enabled':True,'status':'بدء التشغيل','state':'OFFLINE','quality':'','source':'',
+            'codec':'','live_since':None,'room_id':'','last_error':'','nickname':''}
+
+def _set_state(user,state,status, **extra):
+    kw={'state':state,'status':status}
+    kw.update(extra)
+    update(user,**kw)
+
+def _relay_snapshot(user):
+    slot=hub.snapshot(user)
+    sender=slot.get('sender') if slot else None
+    snap=sender.snapshot() if sender and hasattr(sender,'snapshot') else {}
+    pid=None
+    try:
+        proc=getattr(sender,'process',None)
+        pid=int(proc.pid) if proc and proc.poll() is None else None
+    except Exception:
+        pid=None
+    return {
+        'relay_owner':slot.get('owner') if slot else '',
+        'relay_pid':pid,
+        'last_data_time':snap.get('last_source_at'),
+        'bytes_received':snap.get('source_bytes') or 0,
+        'source_age':snap.get('source_age'),
+        'output_seconds':snap.get('output_seconds') or 0,
+        'relay_alive':bool(pid),
+        'session_title':slot.get('title') if slot else '',
+        'relay_dest':slot.get('dest') if slot else '',
+        'restarts':hub.restart_count(user),
+    }
+
+def resource_snapshot():
+    """Best-effort host stats. Not a cgroup quota meter."""
+    out={'load1':None,'cpus':os.cpu_count() or 1,'mem_total_mb':None,'mem_avail_mb':None}
+    try:
+        out['load1']=float(open('/proc/loadavg').read().split()[0])
+    except Exception:
+        pass
+    try:
+        info={}
+        for line in open('/proc/meminfo'):
+            parts=line.split()
+            if len(parts)>=2:info[parts[0].rstrip(':')]=int(parts[1])
+        out['mem_total_mb']=info.get('MemTotal',0)//1024
+        out['mem_avail_mb']=info.get('MemAvailable', info.get('MemFree',0))//1024
+    except Exception:
+        pass
+    return out
+
+def _check_account(user):
+    """One monitor cycle. Starts DirectRelay when OAuth automation is off."""
+    with lock:
+        tsk=tasks.get(user)
+        if not tsk or not tsk.get('enabled'):return
+    relaying=hub.busy(user)
+    if not relaying:
+        _set_state(user,'CHECKING','فحص البث')
+    try:
+        obs=observe_session(user, force=not relaying)
+    except Exception as e:
+        msg=str(e) if isinstance(e,RuntimeError) else 'فشل طلب بيانات البث (%s)'%type(e).__name__
+        if relaying:
+            out=throttle_failure(user, msg)
+            if out:log(user,'[MONITOR] @%s observe failed; relay continues — %s'%(user,out[:120]))
+            return
+        _set_state(user,'ERROR' if 'رفض' in msg else 'BACKOFF', msg, last_error=msg)
+        out=throttle_failure(user,msg)
+        if out:log(user,'[MONITOR] @%s %s'%(user,out))
+        return
+    if obs.get('status')!='live':
+        prev=None
+        with lock:prev=(tasks.get(user) or {}).get('state')
+        if relaying:
+            # small confirmation before killing a live relay
+            try:
+                again=observe_session(user, force=True)
+            except Exception:
+                again=obs
+            if again.get('status')=='live':
+                obs=again
+            else:
+                _stop_direct(user, 'tiktok offline')
+                _set_state(user,'OFFLINE','Offline',quality='',source='',codec='',live_since=None,
+                           room_id=obs.get('room_id') or '', last_error='')
+                log(user,'[MONITOR] @%s OFFLINE'%user)
+                log(user,'[MONITOR] @%s waiting'%user)
+                return
+        else:
+            _set_state(user,'OFFLINE','Offline',quality='',source='',codec='',live_since=None,
+                       room_id=obs.get('room_id') or '', last_error='')
+            if prev!='OFFLINE':
+                log(user,'[MONITOR] @%s OFFLINE'%user)
+            return
+    src=obs.get('sources') or []
+    top=src[0] if src else None
+    brief=top.get('brief') if top else ''
+    codec=(top.get('codec') if top else '') or ''
+    quality=(top.get('resolution') if top else '') or ''
+    live_since=None
+    with lock:
+        cur=tasks.get(user) or {}
+        live_since=cur.get('live_since') or time.time()
+        prev_state=cur.get('state')
+        prev_room=cur.get('room_id')
+    extra={'quality':quality,'source':brief,'codec':codec,'live_since':live_since,
+           'room_id':obs.get('room_id') or '','nickname':obs.get('nickname') or '','last_error':''}
+    extra.update(_relay_snapshot(user))
+    if prev_state!='LIVE' or (prev_room and prev_room!=obs.get('room_id')):
+        log(user,'[MONITOR] @%s LIVE detected'%user)
+        if top:log(user,'[SOURCE] @%s selected %s'%(user,brief))
+        if prev_room and prev_room!=obs.get('room_id') and relaying:
+            log(user,'[MONITOR] @%s session/room changed; source will be refreshed'%user)
+    _set_state(user,'LIVE','LIVE',**extra)
+    _maybe_start_direct(user, obs)
+
+def monitor_loop():
+    """Global monitor: every enabled account in parallel. One fault never blocks the rest."""
+    global _last_monitor_cycle
+    while not _monitor_stop.is_set():
+        _monitor_alive.set()
+        started=time.monotonic()
+        try:
+            with lock:users=[u for u,t in tasks.items() if t.get('enabled')]
+            if users:
+                workers=min(8,len(users))
+                with ThreadPoolExecutor(max_workers=workers,thread_name_prefix='mon') as pool:
+                    futs=[pool.submit(_check_account,u) for u in users]
+                    for f in as_completed(futs,timeout=max(15,INTERVAL*2)):
+                        try:f.result()
+                        except Exception as e:
+                            log('system','[MONITOR] worker fault: %s'%type(e).__name__)
+            _last_monitor_cycle=time.time()
+        except Exception as e:
+            log('system','[MONITOR] cycle error: %s'%type(e).__name__)
+        # Keep YouTube manager alive independently of this loop.
+        try:
+            d=youtube.journal.read()
+            if (d.get('enabled') or d.get('events')) and (not youtube.manager_thread or not youtube.manager_thread.is_alive()):
+                log('system','[MONITOR] YouTube manager thread died; restarting')
+                youtube.launch()
+        except Exception:
+            pass
+        wait=max(1.0,INTERVAL-(time.monotonic()-started))
+        _monitor_stop.wait(wait)
+    _monitor_alive.clear()
+
+@app.get('/',response_class=HTMLResponse)
+def index():return Path(__file__).with_name('index.html').read_text()
+
+def _pick_last_error(tasks_map):
+    """Prefer a LIVE/STALLED/ERROR fault over a stale BACKOFF from an idle account."""
+    last_error=''; last_error_user=''
+    for u,t in tasks_map.items():
+        err=t.get('last_error') or ''
+        if err and t.get('state') in ('LIVE','STALLED','ERROR','STARTING'):
+            return err, u
+    for u,t in tasks_map.items():
+        err=t.get('last_error') or ''
+        if err:
+            return err, u
+    return last_error, last_error_user
+
+@app.get('/health')
+@app.get('/healthz')
+def health_public():
+    with lock:
+        n=len(tasks);enabled=sum(1 for t in tasks.values() if t.get('enabled'))
+        last_error, last_error_user=_pick_last_error(tasks)
+        users=list(tasks.items())
+    active=hub.active_count()
+    per=[]
+    for u,tsk in users:
+        rs=_relay_snapshot(u)
+        per.append({'username':u,'status':tsk.get('state') or '',
+                    'last_data_time':rs.get('last_data_time'),
+                    'bytes_received':rs.get('bytes_received') or 0,
+                    'relay_pid':rs.get('relay_pid'),'relay_alive':bool(rs.get('relay_alive')),
+                    'room_id':tsk.get('room_id') or '','source':tsk.get('source') or '',
+                    'restarts':rs.get('restarts') or 0,'dest':rs.get('relay_dest') or '',
+                    'last_error':tsk.get('last_error') or '','source_age':rs.get('source_age')})
+    res=resource_snapshot()
+    return {'application':'running','monitor':'running' if _monitor_alive.is_set() else 'stopped',
+            'accounts':n,'enabled':enabled,'active_relays':active,
+            'max_concurrent_relays':max_concurrent_relays(),
+            'load1':res.get('load1'),'cpus':res.get('cpus'),
+            'mem_total_mb':res.get('mem_total_mb'),'mem_avail_mb':res.get('mem_avail_mb'),
+            'last_monitor_cycle':_last_monitor_cycle,'last_error':last_error,
+            'last_error_user':last_error_user,
+            'version':APP_VERSION,'rtmp_configured':rtmp_configured(),
+            'metadata_automation':_oauth_automation_on(),
+            'broadcasters':per}
+
+@app.get('/api/health')
+def health_detail():
+    with lock:
+        n=len(tasks)
+        last_error, last_error_user=_pick_last_error(tasks)
+        users=list(tasks.items())
+    per=[]
+    for u,tsk in users:
+        rs=_relay_snapshot(u)
+        per.append({'username':u,'status':tsk.get('state'),'last_error':tsk.get('last_error') or '',
+                    'room_id':tsk.get('room_id') or '','last_data_time':rs.get('last_data_time'),
+                    'bytes_received':rs.get('bytes_received') or 0,'relay_pid':rs.get('relay_pid'),
+                    'relay_alive':rs.get('relay_alive'),'source':tsk.get('source') or ''})
+    mgr=bool(youtube.manager_thread and youtube.manager_thread.is_alive())
+    return {'application':'running','monitor':'running' if _monitor_alive.is_set() else 'stopped',
+            'youtube_manager':'running' if mgr else 'stopped',
+            'accounts':n,'active_relays':hub.active_count(),'last_monitor_cycle':_last_monitor_cycle,
+            'last_error':last_error,'last_error_user':last_error_user,'version':APP_VERSION,'rtmp_configured':rtmp_configured(),
+            'oauth_configured':youtube.api.configured(),'metadata_automation':_oauth_automation_on(),
+            'broadcasters':per}
+
 @app.get('/api/youtube')
 def youtube_state():return youtube.snapshot()
 @app.post('/api/youtube/check')
@@ -424,21 +790,49 @@ def youtube_stop():
 @app.get('/api/state')
 def state():
     with lock:
-        disk=shutil.disk_usage(FILES)
-        # trigger smart view but don't delete here - just report
-        files=[{'name':p.name,'mb':round(p.stat().st_size/1048576,1)} for p in sorted(FILES.iterdir(),reverse=True) if p.suffix in ('.mp4','.ts','.mkv','.flv') and '.partial.' not in p.name]
-        task_list=[{'username':u,**t,'has_token':bool(get_token(u))} for u,t in tasks.items()]
+        task_list=[]
+        for u,t in tasks.items():
+            live_since=t.get('live_since')
+            live_for=int(time.time()-live_since) if live_since else 0
+            rs=_relay_snapshot(u)
+            task_list.append({'username':u,'enabled':t.get('enabled'),'status':t.get('status') or '',
+                'state':t.get('state') or 'OFFLINE','quality':t.get('quality') or '',
+                'source':t.get('source') or '','codec':t.get('codec') or '',
+                'live_since':live_since,'live_for':live_for,'room_id':t.get('room_id') or '',
+                'last_error':t.get('last_error') or '','nickname':t.get('nickname') or '',
+                'has_token':bool(get_token(u)),
+                'relay_pid':rs.get('relay_pid'),'bytes_received':rs.get('bytes_received') or 0,
+                'last_data_time':rs.get('last_data_time'),'relay_alive':rs.get('relay_alive'),
+                'session_title':rs.get('session_title') or '','restarts':rs.get('restarts') or 0,
+                'youtube_status':'relay' if rs.get('relay_alive') else (t.get('state') or '')})
         tiktok_state=tiktok_auth.describe([t['username'] for t in task_list])
-        free_mb = round(disk.free/1048576,1)
-        return {'tasks':task_list,'logs':events[-60:],'files':files,'version':'V9-smart','free_gb':round(disk.free/1073741824,2),'free_mb':free_mb,'max_accounts':MAX_ACCOUNTS if MAX_ACCOUNTS is not None else 'بلا حد','tiktok':tiktok_state, 'keep_last':KEEP_LAST_FILES, 'ensure_free_mb':ENSURE_FREE_MB}
+        active=0
+        try:active=sum(1 for e in youtube.senders.values() if e.get('thread') and e['thread'].is_alive())
+        except Exception:pass
+        last_error, last_error_user=_pick_last_error(tasks)
+        return {'tasks':task_list,'logs':events[-80:],'version':APP_VERSION,'last_error_user':last_error_user,
+                'max_accounts':MAX_ACCOUNTS if MAX_ACCOUNTS is not None else 'بلا حد',
+                'tiktok':tiktok_state,'check_interval':INTERVAL,
+                'source_stall_timeout':SOURCE_STALL_TIMEOUT,
+                'monitor_running':_monitor_alive.is_set(),
+                'active_relays':hub.active_count(),'last_monitor_cycle':_last_monitor_cycle,
+                'max_concurrent_relays':max_concurrent_relays(),
+                **{k:resource_snapshot().get(k) for k in ('load1','cpus','mem_total_mb','mem_avail_mb')},
+                'last_error':last_error,'rtmp_configured':rtmp_configured(),
+                'oauth_configured':youtube.api.configured(),
+                'metadata_automation':_oauth_automation_on(),
+                'volume_ok':_ensure_root()}
+
 @app.post('/api/accounts')
 def add(a:Account):
     try:u=clean_user(a.username)
     except ValueError as e:raise HTTPException(400,str(e))
     with lock:
-        if MAX_ACCOUNTS is not None and u not in tasks and len(tasks)>=MAX_ACCOUNTS:raise HTTPException(400,'بلغت حد الموارد المحدد؛ يمكنك تغييره عبر MAX_ACCOUNTS')
-        tasks.setdefault(u,{'enabled':True,'status':'بدء التشغيل'});tasks[u]['enabled']=True;save();start(u)
+        if MAX_ACCOUNTS is not None and u not in tasks and len(tasks)>=MAX_ACCOUNTS:
+            raise HTTPException(400,'بلغت حد الموارد المحدد؛ يمكنك تغييره عبر MAX_ACCOUNTS')
+        tasks.setdefault(u,_blank_task());tasks[u]['enabled']=True;save()
     if a.token and a.token.strip():set_token(u,a.token)
+    log(u,'[MONITOR] @%s added'%u)
     return {'ok':True}
 @app.post('/api/accounts/{user}/token')
 def account_token(user:str,b:TokenBody):
@@ -449,28 +843,24 @@ def account_token(user:str,b:TokenBody):
 
 @app.get('/api/tiktok/token')
 def tiktok_token_state():
-    """Masked token state only — never the token itself."""
     with lock:users=list(tasks.keys())
     return tiktok_auth.describe(users)
 
 @app.post('/api/tiktok/token/validate')
 def tiktok_token_validate(b:TokenBody):
-    """Ask TikTok whether the pasted token is alive. A rejected token is not saved."""
     raw=(b.token or '').strip()
     if not raw:raise HTTPException(400,'الصق التوكن أولًا')
     report=tiktok_auth.validate(raw)
     if report.get('ok'):
-        # Only a token TikTok accepted reaches the store.
         try:tiktok_auth.save('',raw)
         except ValueError as e:raise HTTPException(400,str(e))
-        log('system','حُفظ توكن تيك توك %s — سيُستخدم للرصد والتنزيل'%report.get('sessionid_masked',''))
+        log('system','حُفظ توكن تيك توك %s'%report.get('sessionid_masked',''))
     else:
         log('system','تيك توك رفض التوكن؛ لم يُحفظ')
     return report
 
 @app.post('/api/tiktok/token/check/{user}')
 def tiktok_token_check(user:str):
-    """Live proof: does this account's room yield video URLs with vs without the token?"""
     try:return tiktok_auth.unlock_check(user)
     except Exception as e:
         raise HTTPException(400,str(e) if isinstance(e,(ValueError,RuntimeError)) else 'تعذر اختبار فتح الحساب')
@@ -482,37 +872,32 @@ def tiktok_token_delete(user:str):
     return {'ok':tiktok_auth.delete(user)}
 @app.post('/api/accounts/{user}/{action}')
 def action(user:str,action:str):
+    do_stop_direct=False
     with lock:
         if user not in tasks:raise HTTPException(404)
         if action=='start':
-            if user in handles and handles[user]['thread'].is_alive() and handles[user]['stop'].is_set():raise HTTPException(409,'انتظر اكتمال إيقاف المقطع')
-            tasks[user]['enabled']=True;start(user)
+            tasks[user]['enabled']=True;tasks[user]['state']='OFFLINE';tasks[user]['status']='بدء التشغيل'
         elif action=='stop':
             tasks[user]['enabled']=False
-            if user in handles:handles[user]['stop'].set()
+            tasks[user]['state']='STOPPING';tasks[user]['status']='متوقف'
+            try:
+                for key,ev in list(youtube.journal.read()['events'].items()):
+                    if ev.get('username')==user:
+                        youtube.event_update(key,closing=True)
+            except Exception:pass
+            do_stop_direct=True
         elif action=='delete':
-            if user in handles and handles[user]['thread'].is_alive():raise HTTPException(409,'أوقف الحساب وانتظر انتهاء الحفظ قبل حذفه')
-            del tasks[user]
-            _tokens.pop(user,None);save_tokens()
+            cleanup_entry(user)
+            do_stop_direct=True
         else:raise HTTPException(400)
         save()
+    if do_stop_direct:
+        _stop_direct(user, action)
     return {'ok':True}
-def safe_file(name):
-    p=(FILES/name).resolve()
-    if p.parent!=FILES or '.partial.' in p.name or p.suffix not in ('.ts','.mp4','.mkv','.flv') or not p.is_file():raise HTTPException(404)
-    return p
-@app.get('/api/files/{name}')
-def download(name:str):return FileResponse(safe_file(name),filename=name)
-@app.delete('/api/files/{name}')
-def delete(name:str):safe_file(name).unlink();return {'ok':True}
+
 @app.on_event('startup')
 def startup():
     load_tokens()
-    # smart cleanup on startup to guarantee space
-    try:
-        smart_cleanup(reason="بدء التشغيل")
-    except Exception:
-        pass
     try:saved=json.loads((ROOT/'tasks.json').read_text())
     except FileNotFoundError:saved={}
     except (OSError,ValueError):
@@ -526,22 +911,15 @@ def startup():
     for u,enabled in saved_items:
         try:u=clean_user(u)
         except ValueError:continue
-        tasks[u]={'enabled':bool(enabled),'status':'متوقف'}
-        if enabled:start(u)
+        tasks[u]=_blank_task();tasks[u]['enabled']=bool(enabled)
+        if not enabled:tasks[u]['status']='متوقف'
+    threading.Thread(target=monitor_loop,daemon=True,name='global-monitor').start()
     youtube.restore()
+    log('system','[MONITOR] waiting')
+
 @app.on_event('shutdown')
 def shutdown():
+    _monitor_stop.set()
+    for u in list(_direct_handles):
+        _stop_direct(u, 'shutdown')
     youtube.stop()
-    for h in list(handles.values()):h['stop'].set()
-    deadline=time.monotonic()+50
-    for h in list(handles.values()):h['thread'].join(timeout=max(0,deadline-time.monotonic()))
-
-# periodic smart janitor every 10 minutes
-def janitor_loop():
-    while True:
-        time.sleep(600)
-        try:
-            smart_cleanup(reason="دوري كل 10 دقايق")
-        except Exception:
-            pass
-threading.Thread(target=janitor_loop, daemon=True).start()

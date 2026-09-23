@@ -1,0 +1,12 @@
+# Only here to pin the repo's own style rules: this codebase writes dense single-statement lines
+# on purpose (it is a single-file Space app), so line length and one-letter exception names are
+# not findings. Nothing in requirements.txt changes because of this file.
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+
+[tool.ruff.lint]
+ignore = ["E501", "E741", "E402", "W291", "W293"]
+
+[tool.ruff.format]
+quote-style = "double"

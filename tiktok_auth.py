@@ -292,7 +292,22 @@ def describe(users=()):
         per_account[u] = {'authenticated': s['authenticated'], 'source': s['source'],
                           'masked': s['masked'], 'tt_target_idc': s['tt_target_idc'],
                           'expiry': s.get('expiry')}
-    glob = session_for(None)
+    # Advisory only (never a hard block): an age-restricted room with no sid_guard means the
+    # app cannot warn before the ~6 h session dies, and at boot it looked exactly like a code
+    # fault because the rejection surfaced as a generic "internal error".
+    warnings = {}
+    def _check(u, s, anonymous_ok):
+        if not s['authenticated']:
+            if not anonymous_ok:
+                warnings[u] = 'لا توكن جلسة ولا احتياطي عام؛ الغرف المقيدة بعمر (18+) لن تُرصد'
+        elif not s.get('expiry'):
+            warnings[u] = ('التوكن بلا sid_guard، فلا يمكن تتبع انتهاء صلاحيته (جلسات تيك توك '
+                           'تموت عادةً خلال ~6 ساعات) — إن ظهرت رسالة رفض 401/403 فالتوكن هو السبب؛ '
+                           'الصق سطر cookies كاملًا هذه المرة (طوله %d)' % len(s['sessionid']))
+        return None
+    glob = session_for(None)          # a global fallback makes a per-account token optional
+    for u in users: _check(u, session_for(u), glob['authenticated'])
+    _check('_default', glob, False)
     known_vars = sorted({n for n in os.environ if n.startswith('TIKTOK_')})
     return {'default_authenticated': glob['authenticated'], 'default_source': glob['source'],
             'default_masked': glob['masked'], 'default_expiry': glob.get('expiry'),
@@ -300,7 +315,8 @@ def describe(users=()):
             'accounts_with_token': [u for u, v in per_account.items() if v['authenticated']],
             'env_variables_present': known_vars,
             'store_configured': bool(_store_path),
-            'store_entries': sorted(k for k in _read_store() if k != '_default')}
+            'store_entries': sorted(k for k in _read_store() if k != '_default'),
+            'warnings': warnings}
 
 
 # --------------------------------------------------------------------------- #

@@ -2,26 +2,39 @@
 Each event carries the name/title/hashtags of the TikTok account it relays, and each
 account gets its own reusable ingestion stream so concurrent events never mix.
 Fail closed on ambiguous remote creates."""
-import os, re, threading, time, uuid
+import os, re, subprocess, threading, time, uuid
 from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 from urllib.parse import urlparse
 from curl_cffi import requests
-from relay import Sender
-from flv_bridge import FormatChanged, TimebaseReset
+from relay import RelayStartError, Sender, SourceStalled
+from flv_bridge import FormatChanged
+import inspect
+
 from youtube_api import GoogleAPI, Journal, APIError
+from ingest import hub, env_rtmp_destination, rtmp_configured, format_session_title, APP_VERSION, max_concurrent_relays
 
 class ManagedYouTube:
     def __init__(self,ffmpeg,observe,log,accounts,path,headers_for=None):
         self.ffmpeg=ffmpeg;self.observe=observe;self.log=log;self.accounts=accounts
+        # ffprobe path is resolved by the app; the codec-aware copy/transcode decision needs it,
+        # and its absence must only disable that decision, never the relay.
+        self.ffprobe=os.getenv('FFPROBE_PATH') or ''
+        # Supervisor backoff: 1s after a healthy run, doubling to a cap while a fault persists.
+        self.retry_min=max(1.0,float(os.getenv('YOUTUBE_RETRY_MIN','1')))
+        self.retry_max=max(self.retry_min,float(os.getenv('YOUTUBE_RETRY_MAX','60')))
+        self.retry={}          # username -> current backoff seconds
+        self.shutdown=threading.Event()
         self.headers_for=headers_for or (lambda user:{})
         self.journal=Journal(path);self.api=GoogleAPI(self.journal)
         self.operations=threading.RLock()
         self.manager_thread=None;self.manager_stop=threading.Event()
         self.senders={}      # session_key -> {'thread','stop','sender'}
         self.destinations={} # username -> rtmps url (in-memory only, never persisted)
-        self.scan=max(15,int(os.getenv('YOUTUBE_SCAN_SECONDS','30')))
-        self.end_grace=max(30,int(os.getenv('YOUTUBE_END_GRACE','90')))
+        self.scan=max(8,int(os.getenv('YOUTUBE_SCAN_SECONDS') or os.getenv('CHECK_INTERVAL','20')))
+        self.end_grace=max(15,int(os.getenv('YOUTUBE_END_GRACE','40')))
+        self._unstable={}
+        self._live_confirm={}
         # Reuse one YouTube broadcast when TikTok moves the streamer to a new session. The stream
         # key is persistent (isReusable) and the broadcast is created with enableAutoStop=false,
         # so the broadcast stays resumable and the watch URL does not change. YOUTUBE_REUSE_IDLE
@@ -29,17 +42,113 @@ class ManagedYouTube:
         self.reuse=str(os.getenv('YOUTUBE_REUSE_BROADCAST','1')).strip().lower() not in ('0','false','off','no')
         self.reuse_idle=max(120,int(os.getenv('YOUTUBE_REUSE_IDLE','600')))
         self.resume_check=max(30,int(os.getenv('YOUTUBE_RESUME_CHECK','60')))
+        # إيقاع إعادة المحاولة عندما تكون تيك توك «مباشرة» بلا مرشّحات (لحظات انتقال جولات PK):
+        # كان الحدث ينتظر دورة المشغّل كاملة (30ث) مع كاش رصد قديم، فبدا «معلّقًا على يوتيوب».
+        self.source_retry=max(5,int(os.getenv('YOUTUBE_SOURCE_RETRY',str(min(15,self.scan)))))
         self.max_events=max(1,int(os.getenv('YOUTUBE_MAX_EVENTS','3')))
         self.last_logged=None;self.status_text='متوقف'
+        # Written in _select_source / _skip_note; declared here so a fresh manager never has to
+        # rely on getattr() defaults (and so the reason survives the first skip).
+        self._probe_note='';self._skip_last={}
+        # آخر رصد صالح لكل حساب. أثناء جولات PK ترجع تيك توك لحظاتٍ بلا أي stream block
+        # (أو تُقصف جلستُنا بـ 403)، ومن دون هذه الذاكرة يسقط المرسل إلى «انتظار المصدر»
+        # حتى لو كانت روابطه الموقّعة ما زالت صالحة لساعات. YOUTUBE_OBS_HOLD_SECONDS يضبط
+        # السقف، و0 يطفئ الاحتفاظ.
+        self.hold_seconds=max(0.0,float(os.getenv('YOUTUBE_OBS_HOLD_SECONDS','900')))
+        self._held={};self._last_force_at={};self.hammer={};self.retry_at={};self._offline_logged=set();self._gate_note_at={};self.auth_pause={};self.starve={};self._hold_notes={};self.last_seen_status={};self._blocked403={};self._skip_probe_once={};self._skip_hold=set();self._loop_miss={}
+        # هل تقبل دالة الرصد المحقونة force=؟ (app.py يفعّلها؛ الاختبارات قد لا تفعل)
+        try:self._observe_force='force' in inspect.signature(self.observe).parameters
+        except (TypeError,ValueError):self._observe_force=False
+    def _observe(self,user,force=False,bypass_throttle=False,allow_hold=True):
+        """Rصد مع تجاوز الكاش عند الطلب، ومع آخر نتيجة صالحة كاحتياطي.
+
+        «الجلسة مستمرة؛ انتظار المصدر المحدد للجودة» كان يظهر في كل مرة تُبدّل فيها تيك
+        توك شكل الاستجابة (دخول جولة PK أو الخروج منها) أو ترفض جلستَنا مؤقتًا: المرسل
+        كان يرى room_id/مصدرًا قديمًا أو فارغًا فيخرج أو ينتظر. الآن نطلب رصدًا طازجًا
+        فورًا بدل انتظار انتهاء الكاش، وإذا كان الطازج فارغًا/فاشلًا نتمسك بآخر مصدر صالح
+        طالما أنه ضمن YOUTUBE_OBS_HOLD_SECONDS — الروابط الموقّعة تعيش أطول من هذه الفجوة.
+        """
+        now=time.monotonic()
+        if force and not self._observe_force:force=False
+        # الفواصل الصغيرة تمنع عاصرة رصد: القفز مسموح مرة كل YOUTUBE_FORCE_GAP ث، إلا عند
+        # علامة صريحة (موت خيط الإرسال) فلا داعي لتأخير إعادة الربط.
+        gap=max(0.0,float(os.getenv('YOUTUBE_FORCE_GAP','5')))
+        if force and not bypass_throttle and now-float(self._last_force_at.get(user) or 0)<gap:force=False
+        err=None
+        try:
+            obs=self.observe(user,force=force) if force else self.observe(user)
+        except Exception as e:
+            err=e;obs=None
+        if obs and obs.get('status')=='live' and obs.get('sources'):
+            self._held[user]=(now,obs);return obs
+        held=self._held.get(user)
+        use_hold=allow_hold and user not in self._skip_hold
+        if use_hold and held and self.hold_seconds and now-held[0]<=self.hold_seconds:
+            if err is not None or not (obs or {}).get('sources'):
+                self._log_throttled(user,'تيك توك لم يُرجع مصدرًا الآن (%s)؛ نتمسك بآخر مصدر صالح (%ds)'
+                    %((type(err).__name__ if err else 'بلا مرشّحات'),int(now-held[0])))
+                return held[1]
+        if err is not None:raise err
+        return obs or {'status':'unknown','room_id':'','sources':[],'nickname':'','live_title':''}
+    def sender_exit_on_observe(self, user, status, pushing):
+        """True only after confirmed idle+offline. A single empty observe must not kill the supervisor."""
+        if pushing or status=='live':
+            self._loop_miss.pop(user, None)
+            return False
+        n=int(self._loop_miss.get(user) or 0)+1
+        self._loop_miss[user]=n
+        need=max(2, int(os.getenv('YOUTUBE_SENDER_OFFLINE_CONFIRM','2')))
+        return n>=need
+    def needs_attention(self,key):
+        """الخيط مات بلا دفعة أخيرة = علامة انتقال غرفة/انتهاء توقيعيات لا علامة انتهاء بث.
+        تُستعمل للقفز فوق كاش الرصد في الدورة التالية بدل انتظاره."""
+        entry=self.senders.get(key)
+        if not entry:return False
+        if entry['thread'].is_alive():return False
+        try:return not entry['sender'].alive()
+        except Exception:return True
     def marker(self):return 'QUSAI-AUTO-'+self.journal.read()['instance']
+    def send_mode_setting(self):
+        """Ingestion mode chosen in the UI (persisted), else the image default.
+
+        The mode is the actual lever against viewer-side freezing: a constant canvas never has
+        to renegotiate when TikTok flips to a PK layout or changes size, while copy mode must
+        re-announce and re-keyframe. It lives in the journal because a Space cannot rewrite its
+        own environment variables, so a Dockerfile ENV would need a factory rebuild.
+        """
+        try:return str((self.journal.read()['settings'].get('send_mode') or '')).strip().lower()
+        except Exception:return ''
+    def audio_mode_note(self):
+        """What the audience actually receives, for the UI line."""
+        try:d=self.journal.read()
+        except Exception:return ''
+        return str(d['settings'].get('send_mode') or '')
     @staticmethod
     def video_sources(sources):
-        mode=os.getenv('YOUTUBE_VIDEO_MODE','original').strip().lower()
-        if mode=='h264':return [s for s in sources if any(c in s['label'].lower() for c in ('h264','avc'))]
+        """Renditions the relay may use, best first.
+
+        Two hard rules, both learned from the live source of this Space:
+        1. the h265-only renditions are useless in copy mode (ffprobe cannot even open them),
+           so when the policy can copy we prefer the H.264 rendition of the same size;
+        2. the list is not truncated to one item — a TikTok rendition URL is signed and expires
+           before the broadcast ends, and the next rendition must be reachable in the same tick.
+        """
+        mode=os.getenv('YOUTUBE_VIDEO_MODE','h264').strip().lower()
+        if mode=='h264':return [c for c in sources if any(k in str(c.get('codec','')).lower() or k in c['label'].lower() for k in ('h264','avc'))][:int(os.getenv('YOUTUBE_SOURCE_LIMIT','6'))]
         if mode!='original':raise RuntimeError('YOUTUBE_VIDEO_MODE يجب أن يكون original أو h264')
-        supported=[s for s in sources if any(c in s['label'].lower() for c in ('h264','avc','h265','hevc'))]
-        # Strict top source: no silent quality downgrade in original mode.
-        return supported[:1]
+        supported=[c for c in sources if any(k in c['label'].lower() for k in ('h264','avc','h265','hevc'))]
+        prefer=str(os.getenv('YOUTUBE_PREFER_H264','1')).strip().lower() in ('1','on','true','yes')
+        if prefer and os.getenv('YOUTUBE_SEND_MODE','auto').strip().lower() in ('auto','copy'):
+            supported=sorted(supported,key=lambda c:0 if any(k in str(c.get('codec','')).lower() for k in ('h264','avc')) else 1)
+        return supported[:int(os.getenv('YOUTUBE_SOURCE_LIMIT','6'))]
+    @staticmethod
+    def _adult_account(user):
+        # قيد جمهور 18+ غير مدعوم في واجهة يوتيوب الرسمية (ageGating/ytRating قراءة فقط
+        # ولا يُقبل في insert/update). الإعلان الوحيد المدعوم: selfDeclaredMadeForKids=false
+        # — إعلان صريح أن البث ليس للأطفال، يحمي من الإعداد الافتراضي على مستوى القناة
+        # الذي قد يصنّف البث «محتوى أطفال»؛ قيد 18+ الفعلي يُضبط من استوديو يوتيوب.
+        allowed=str(os.getenv('YOUTUBE_ADULT_ACCOUNTS','ahmedbarbooka1,ahmadbarbooka23,ahmedbarbooka2')).strip()
+        return str(user or '').strip().lower() in [x.strip().lower() for x in allowed.split(',') if x.strip()]
     @staticmethod
     def extract_hashtags(text):
         """Hashtags come from the TikTok live title itself, deduplicated, at most 12."""
@@ -72,11 +181,33 @@ class ManagedYouTube:
     def set_status(self,text):self.status_text=text
     @staticmethod
     def safe_error(e):
-        if isinstance(e,(APIError,RuntimeError,ValueError)):return str(e)
-        # Keep the message generic (no raw network/traceback text can leak), but name the
-        # exception class. Without it a KeyError from a stale saved template is
-        # indistinguishable from any other internal fault and cannot be diagnosed.
-        return 'خطأ داخلي في إدارة يوتيوب؛ التوقف عن الإنشاء لحماية الأحداث ('+type(e).__name__+')'
+        # A TikTok session/limit fault reaches us as the RuntimeError app.py raises (never an
+        # APIError/manager fault), and drive_event writes its text straight into the event note.
+        # It is not a manager fault: the next cycle retries the same event and the watch URL does
+        # not change — but raw it read as "تيك توك رفض الجلسة" on an otherwise healthy push.
+        if isinstance(e,(APIError,RuntimeError,ValueError)):
+            text=str(e)
+            if isinstance(e,RuntimeError) and any(m in text for m in ('رفض الجلسة','حدّ الطلبات','تعذر الوصول إلى تيك توك','لا يعرف هذا الحساب')):
+                return 'تعذّر التأكد من تيك توك؛ سيُعاد في الدورة التالية — '+text
+            return text
+        # Keep the message generic (no raw network/traceback text can leak) but name the
+        # exception class *and the exact code location*. A bare "(TypeError)" is what left
+        # @viggoo313's event at output_seconds=0 with no way to tell which line was dying —
+        # the frame is repo-internal text, so it leaks nothing about tokens or stream URLs.
+        where=''
+        tb=getattr(e,'__traceback__',None)
+        if tb is not None:
+            while tb.tb_next is not None:tb=tb.tb_next
+            where=' عند %s:%d'%(os.path.basename(tb.tb_frame.f_code.co_filename),tb.tb_lineno)
+        return 'خطأ داخلي في إدارة يوتيوب؛ التوقف عن الإنشاء لحماية الأحداث ('+type(e).__name__+where+')'
+    FAULT_MARKS=('حماية الأحداث','خطأ داخلي','networkOrInvalidResponse','تعذّر التأكد من تيك توك')
+    @classmethod
+    def is_fault_note(cls,note):
+        """Single source of truth for «this note is a transient fault marker, wipe it once
+        the path that failed has worked again». It used to be an inline tuple of two marks
+        repeated at seven call sites, which is how the recovery checks drifted apart."""
+        note=note or ''
+        return any(m in note for m in cls.FAULT_MARKS)
     def _event_error(self,key,e):
         text=self.safe_error(e)
         ev=self.journal.read()['events'].get(key) or {}
@@ -88,32 +219,92 @@ class ManagedYouTube:
         SSLError left the UI stuck for 40 min even though the stream was healthy."""
         ev=self.journal.read()['events'].get(key)
         if not ev:return
-        note=ev.get('note') or ''
-        if note and ('حماية الأحداث' in note or 'خطأ داخلي' in note or 'networkOrInvalidResponse' in note):
+        if self.is_fault_note(ev.get('note')):
             self.event_update(key, note='')
 
+    def _youtube_rejected(self,user,room_id,reason):
+        """N16/N16b: رفض يوتيوب 403 (صلاحية/سقف) عند إنشاء الحدث أو تحديثه.
+        ليست خطأً عابرًا: حدث planned بلا مفتاح يعني مقعدًا محروقًا من السقف وحالة
+        مربكة على اللوحة، وإعادة المحاولة كل دورة مسح تكرر الرفض بلا نهاية. نكتب
+        ملاحظة صادقة، نُنهي كل أحداث المستخدم غير المغلقة، ونقفل مفتاح الجلسة داخل
+        نافذة زمنية — يُعاد الاكتشاف تلقائيًا بعد معالجة الصلاحية أو انقضاء النافذة."""
+        _keys=[k for k,ev in self.journal.read()['events'].items() if ev.get('username')==user and not ev.get('closing')]
+        for _k in _keys:
+            self.event_note(_k,'يوتيوب رفض إنشاء/تحديث الحدث (%s): تحقّق من صلاحية البث المباشر وسقف الأحداث في حسابك' % reason)
+            try:self.finish_event(_k)
+            except Exception:self.archive_event(_k,'local_cancelled_'+str(reason))
+        _rid=str(room_id or '')
+        if _rid:self._blocked403[user+':'+_rid]=time.monotonic()
+        self.log(user,'[MONITOR] يوتيوب رفض إنشاء الحدث (403/%s)؛ أُغلق حدثه ويُمنع تكرار المفتاح %d ث — يُعاد الاكتشاف بعد معالجة الصلاحية'%(reason,int(float(os.getenv('YOUTUBE_403_BLOCK_SECONDS','600')))))
+
     # ---------- channel / settings ----------
-    def check_channel(self):
+    def check_channel(self,allow_switch=False,expected=None,report_only=False):
         result=self.api.call('channels',params={'part':'id,snippet','mine':'true'})
         channels=result.get('items',[])
         if len(channels)!=1:raise RuntimeError('لم نجد قناة واحدة مفوضة؛ أعد OAuth واختر قناة يوتيوب الصحيحة')
         channel={'id':channels[0]['id'],'title':channels[0]['snippet']['title']}
         old=self.journal.read()['channel']
-        if old and old['id']!=channel['id']:raise RuntimeError('القناة المفوضة تغيرت؛ توقف آمن لحماية أحداث القناة السابقة')
+        if old and old['id']!=channel['id']:
+            # التبديل المتعمد فقط: تمرير معرف القناة الجديدة نفسه في /api/youtube/start
+            # هو تأكيد المشغّل الصريح (فحص الربط ثم تأكيد القناة). بلا هذا التأكيد يبقى
+            # التوقف الآمن — فتغيّر القناة غير المتوقع قد يعني اختطاف التوكن، والقناة
+            # الجديدة لا ترث أحداث القناة السابقة ولا مصادرها إطلاقًا.
+            if allow_switch and expected==channel['id']:
+                self._migrate_channel(old,channel)
+            elif report_only:
+                # «فحص الربط» يبلّغ عن القناة الجديدة دون اعتمادها: المشغّل يحتاج المعرف
+                # ليؤكده في التفعيل، وكتابته بالسجل هنا كانت تُبطل التوقف الآمن نفسه.
+                return dict(channel,previous=old)
+            else:
+                raise RuntimeError('القناة المفوضة تغيرت؛ توقف آمن لحماية أحداث القناة السابقة')
         self.journal.change(lambda d:d.update(channel=channel))
         return channel
+    def _migrate_channel(self,old,new):
+        # أحداث القناة السابقة بلا معنى هنا: broadcast_id ومفاتيح الإرسال تخص القناة
+        # القديمة، وأي تعديل عليها بالتوكن الجديد سيرفض أو يخطئ. أرشفة محلية صادقة
+        # (بلا حذف/تعديل بعيد — التزامنا الثابت) وتسجيد المصادر القديمة.
+        d=self.journal.read();_n=len(d['events'])
+        def change(dd):
+            for ev in dd['events'].values():
+                dd['history'].append({'session_key':ev.get('session_key',''),'broadcast_id':ev.get('broadcast_id'),
+                    'title':ev.get('title',''),'username':ev.get('username',''),'nickname':ev.get('nickname',''),
+                    'note':'تبديل القناة المفوضة؛ الحدث كان يخص القناة السابقة ('+str((old or {}).get('title') or (old or {}).get('id',''))+')',
+                    'outcome':'local_cancelled_channel_switch','ended_at':time.time()})
+            dd['events']={}
+            dd['streams']={}
+        self.journal.change(change)
+        for key in list(self.senders):self.stop_sender(key)
+        self.log('youtube','تم اعتماد قناة جديدة («%s» بدل «%s») بتأكيدك الصريح: أُرشفت %d حدثًا للقناة السابقة محليًا بلا أي تعديل بعيد، وسُجّدت مصادرها القديمة'%(new.get('title',''),(old or {}).get('title',''),_n))
     def check(self):
-        with self.operations:return self.check_channel()
+        # الفحص بلاغٌ لا اعتماد: يعيد القناة الجديدة (+ السابقة) ويبقي التوقف الآمن قائمًا
+        with self.operations:return self.check_channel(report_only=True)
     def settings(self,values):
         with self.operations:
             d=self.journal.read()
+            clean={k:str(values.get(k,'')).strip() for k in ('name','privacy','title','description','send_mode')}
+            if clean['send_mode'] and clean['send_mode'] not in ('auto','copy','fixed1080','fixed720'):
+                raise ValueError('وضع الإرسال يجب أن يكون auto أو copy أو fixed1080 أو fixed720')
+            if clean['privacy'] not in ('public','unlisted','private'):raise ValueError('خصوصية غير صالحة')
+            if 'send_mode' in values:
+                # The ingestion mode is safe to change mid-broadcast: it only decides what the
+                # next FFmpeg restart receives, and the sender re-reads it from the journal.
+                # Rejected while templates change, because a broken template would publish a
+                # malformed event nobody can fix without OAuth.
+                def change(dd):
+                    dd['settings']['send_mode']=clean['send_mode']
+                self.journal.change(change)
+                for entry in self.senders.values():
+                    try:entry['sender'].mode_override=clean['send_mode'] or None
+                    except Exception:pass
+                self.log('system','وضع الإرسال الآن: '+(clean['send_mode'] or 'auto')+
+                         ' — يُطبَّق على إعادة الاتصال التالية (خلوًا من إعادة تشغيل الحاوية)')
+                if not any(k in values and values.get(k) for k in ('title','description','privacy','name')):
+                    return
             if d['enabled'] or d['events']:
                 raise ValueError('عطّل الأتمتة وانتظر إغلاق الأحداث قبل تعديل قوالب الأحداث')
-            clean={k:str(values.get(k,'')).strip() for k in ('name','privacy','title','description')}
-            if clean['privacy'] not in ('public','unlisted','private'):raise ValueError('خصوصية غير صالحة')
             if len(clean['name'])>80:raise ValueError('الاسم الاحتياطي حتى 80 حرفًا (الاسم الفعلي يُجلب من حساب تيك توك)')
-            test={'name':'فلان','title':'بث تجريبي','hashtags':'#تجربة','date':'11-09-2026','time':'16:30:00','username':'example','room_id':'123',
-                  'nickname':'فلان','live_title':'بث تجريبي'}
+            test={'name':'فلان','title':'بث تجريبي','hashtags':'#تجربة','date':'2026-09-23','time':'14:35','username':'example','room_id':'123',
+                  'nickname':'فلان','live_title':'بث تجريبي','broadcaster':'فلان'}
             try:title=clean['title'].format(**test);desc=clean['description'].format(**test)
             except (KeyError,ValueError,IndexError,AttributeError):raise ValueError('متغير قالب غير مدعوم')
             if not title or len(title)>100 or any(c in title+desc for c in '<>') or len(desc)>4500:
@@ -130,10 +321,22 @@ class ManagedYouTube:
         for key,ev in d['events'].items():
             entry=self.senders.get(key)
             s=entry['sender'].snapshot() if entry and entry['thread'].is_alive() else {}
-            events.append({'username':ev['username'],'nickname':ev.get('nickname',''),'room_id':ev['room_id'],
-                'title':ev['title'],'phase':ev.get('phase'),'youtube_status':ev.get('youtube_status'),
-                'closing':bool(ev.get('closing')),'broadcast_id':ev['broadcast_id'],'note':ev.get('note',''),
+            events.append({'username':ev.get('username',''),'nickname':ev.get('nickname',''),'room_id':ev.get('room_id',''),
+                # `.get` عمدًا: القيد ملف JSON على قرص مشارك — سطر ناقص من كتابة متقطعة كان
+                # سيرمي KeyError داخل snapshot() فيسقط /api/youtube بـ500 ويُعمى Panel كله.
+                'title':ev.get('title',''),'phase':ev.get('phase'),'youtube_status':ev.get('youtube_status'),
+                'closing':bool(ev.get('closing')),'broadcast_id':ev.get('broadcast_id',''),'note':ev.get('note',''),
+                'adult_only':bool(ev.get('adult_only')),
                 'status':s.get('status',''),'source':s.get('source',''),'output_seconds':s.get('output_seconds',0),
+                # عمر آخر بايت من المصدر + حدّ الحارس: اللوحة تُظهر «المصدر صامت 12 ث» بدل أن
+                # يظن المشاهد أن البث ميت بينما الجلسة تعمل (ما حدث في تجمّد @viggoo313).
+                # صمت المصدر لحظة آخر قفل: يشرح في اللوحة سبب 187 (جوع تغذية لا رفض مستقبِل).
+                'source_age_seconds':s.get('source_age'),'source_gap':s.get('source_gap'),
+                # آخر سطور stderr من FFmpeg بعد إخفاء الرابط والمفتاح: «لماذا أُغلقت الجلسة» لا يُترك تخمينًا
+                'ffmpeg_errors':list(s.get('ffmpeg_errors') or []),
+                'ffmpeg_diagnostics':list(s.get('ffmpeg_diagnostics') or []),
+                'source_stall_limit':entry['sender'].stall_limit if entry else 0,
+                'retry_in':round(max(0.0, (self.retry_at.get(key) or 0)-time.monotonic()), 1),
                 # YouTube's own verdict on the inbound stream, so the UI can show why
                 # viewers buffer instead of us guessing at the cause.
                 'youtube_health':ev.get('youtube_health',''),'youtube_issues':ev.get('youtube_issues','')})
@@ -141,26 +344,38 @@ class ManagedYouTube:
         # UI can show whether the constant-canvas protection has kicked in.
         try:
             probe_sender=Sender(self.ffmpeg,self.log,self.headers_for)
+            probe_sender.mode_override=self.send_mode_setting()
             send_mode=probe_sender.send_mode()
         except Exception:
-            send_mode=os.getenv('YOUTUBE_SEND_MODE','copy')
-        return {'status':self.status_text,'automatic':d['enabled'],'events':events,
+            send_mode=self.send_mode_setting() or os.getenv('YOUTUBE_SEND_MODE','auto')
+        return {'status':self.status_text,'automatic':d['enabled'],
+                'app_version':APP_VERSION,
+                'rtmp_configured':rtmp_configured(),
+                'oauth_configured':self.api.configured(),
+                'metadata_automation':bool(d['enabled'] and self.api.configured()),
+                'events':events,
+                # the persisted UI choice (may be '' = use the image default) — the UI shows this
+                # rather than guessing, because the effective mode also depends on the source codec
+                'send_mode_setting':d['settings'].get('send_mode',''),
                 'video_mode':os.getenv('YOUTUBE_VIDEO_MODE','original'),'configured':self.api.configured(),
                 'send_mode':send_mode,
                 'watched_accounts':list(self.accounts()),'channel':d['channel'],'settings':d['settings'],
-                'budget':d['budget'],'history_count':len(d['history']),'max_events':self.max_events}
+                'budget':d['budget'],'history_count':0,'max_events':self.max_events,
+                'history':[]}
 
     # ---------- enable / disable / lifecycle ----------
     def enable(self,expected_channel):
         if os.getenv('YOUTUBE_VIDEO_MODE','original').strip().lower() not in ('original','h264'):raise ValueError('YOUTUBE_VIDEO_MODE يجب أن يكون original أو h264')
         with self.operations:
             if not self.api.configured():raise ValueError('أسرار OAuth الثلاثة غير مكتملة')
-            channel=self.check_channel()
+            channel=self.check_channel(allow_switch=True,expected=expected_channel)
             if not expected_channel or expected_channel!=channel['id']:raise ValueError('افحص الربط وأكّد القناة الصحيحة قبل التفعيل')
             if any(e.get('closing') for e in self.journal.read()['events'].values()):
                 raise ValueError('توجد أحداث قيد الإنهاء؛ انتظر اكتمال تنظيفها')
+            self.clear_pacing(None, 'تفعيل الأتمتة')      # قرار بشري صريح يُلغي العقاب الآلي
             self.journal.change(lambda d:d.update(enabled=True));self.launch()
     def disable(self):
+        self.clear_pacing(None, 'تعطيل الأتمتة')
         with self.operations:
             def change(d):
                 d['enabled']=False
@@ -179,7 +394,7 @@ class ManagedYouTube:
             self.launch()
     def stop(self):
         # Process shutdown is not a user-requested end. Preserve remote events for restart recovery.
-        self.manager_stop.set()
+        self.shutdown.set();self.manager_stop.set()
         for key in list(self.senders):self.stop_sender(key)
 
     # ---------- remote helpers ----------
@@ -239,25 +454,31 @@ class ManagedYouTube:
     # ---------- events ----------
     def open_event(self,user,observation):
         d=self.journal.read();key=user+':'+observation['room_id']
+        # قفل رفض 403 يُفحص أولًا: بعد الإغلاق يبقى المفتاح في history والفحص اللاحق كان
+        # يسمح بلوغ الحدث مرة أخرى كل دورة رفض متكررة (الرفض حصل لأن المفتاح في history).
+        block=self._blocked403.get(key)
+        if block and time.monotonic()-block<float(os.getenv('YOUTUBE_403_BLOCK_SECONDS','600')):
+            self._skip_note(user,'يوتيوب رفض إنشاء حدث لهذه الجلسة (403) مؤخرًا؛ ننتظر %d ث قبل المحاولة من جديد'%int(float(os.getenv('YOUTUBE_403_BLOCK_SECONDS','600'))-(time.monotonic()-block)))
+            return False
         if key in d['events'] or any(h['session_key']==key for h in d['history']):return False
         dt=datetime.now(ZoneInfo('Asia/Baghdad'));settings=d['settings']
         nickname=str(observation.get('nickname') or '').strip()
         live_title=str(observation.get('live_title') or '').strip()
         name=nickname or user
-        title_value=live_title or (name+' — بث مباشر')
+        title_value=live_title or name
         hashtags=self.extract_hashtags(live_title)
-        values={'name':name,'title':title_value,'hashtags':hashtags,'date':dt.strftime('%d-%m-%Y'),
-                'time':dt.strftime('%H:%M:%S'),'username':user,'room_id':observation['room_id'],
-                # Legacy aliases. Journals written by older builds keep their saved
-                # templates, and those used {nickname}/{live_title}. Without these the
-                # format() below raises KeyError, which safe_error() masks into a generic
-                # "internal error" — so no event is ever created and nothing goes to air.
-                'nickname':name,'live_title':live_title}
-        title=settings['title'].format(**values)[:100];marker=self.marker()+'-EVENT-'+uuid.uuid4().hex
+        values={'name':name,'title':title_value,'hashtags':hashtags,'date':dt.strftime('%Y-%m-%d'),
+                'time':dt.strftime('%H:%M'),'username':user,'room_id':observation['room_id'],
+                'nickname':name,'live_title':live_title,'broadcaster':name}
+        title_tpl=(os.getenv('YOUTUBE_TITLE_TEMPLATE','').strip() or settings.get('title') or '{broadcaster} | {date} {time}')
+        try:title=title_tpl.format(**values)[:100]
+        except (KeyError,ValueError,IndexError,AttributeError):
+            title=('%s | %s %s'%(name,values['date'],values['time']))[:100]
+        marker=self.marker()+'-EVENT-'+uuid.uuid4().hex
         desc=self.description_with_links(settings['description'].format(**values)[:4400],user,hashtags)+'\n\n'+marker
         ev={'username':user,'room_id':observation['room_id'],'session_key':key,'marker':marker,
             'nickname':name,'live_title':live_title,'title':title,'description':desc,
-            'privacy':settings['privacy'],'created_at':time.time(),'note':'',
+            'privacy':settings['privacy'],'created_at':time.time(),'note':'','adult_only':self._adult_account(user),
             'broadcast_id':None,'create_pending':False,'phase':'planned','bound':False,'was_live':False,
             'closing':False,'last_poll':0,'offline_since':None,'offline_count':0}
         def change(d):d['events'][key]=ev
@@ -273,7 +494,7 @@ class ManagedYouTube:
                 self.event_update(key,create_pending=True,phase='creating')
                 body={'snippet':{'title':ev['title'],'description':ev['description'],
                     'scheduledStartTime':(datetime.now(timezone.utc)+timedelta(seconds=30)).isoformat()},
-                    'status':{'privacyStatus':ev['privacy']},
+                    'status':dict({'privacyStatus':ev['privacy']},**({'selfDeclaredMadeForKids':False} if self._adult_account(ev['username']) else {})),
                     'contentDetails':{'enableAutoStart':False,'enableAutoStop':False,'enableDvr':True,
                                       'recordFromStart':True,'monitorStream':{'enableMonitorStream':False}}}
                 try:r=self.api.call('liveBroadcasts','POST',{'part':'snippet,status,contentDetails'},body)
@@ -299,8 +520,10 @@ class ManagedYouTube:
             ev=d['events'].pop(key,None)
             if ev is None:return
             d['history'].append({'session_key':ev['session_key'],'broadcast_id':ev['broadcast_id'],
-                'title':ev['title'],'username':ev['username'],'nickname':ev.get('nickname','')})
+                'title':ev['title'],'username':ev['username'],'nickname':ev.get('nickname',''),
+                'note':ev.get('note','')})
             d['history'][-1].update(outcome=outcome,ended_at=time.time())
+            del d['history'][:-40]
         self.journal.change(change)
         self.stop_sender(key)
     def finish_event(self,key):
@@ -319,22 +542,83 @@ class ManagedYouTube:
         ev=self.journal.read()['events'][key]
         remote=self.remote('liveBroadcasts',ev['broadcast_id'])
         if not remote:self.archive_event(key,'missing');return True
-        if ev['marker'] not in remote.get('snippet',{}).get('description','').splitlines():
-            raise RuntimeError('لا يمكن إنهاء حدث لا يحمل علامة هذه الجلسة')
         status=remote.get('status',{}).get('lifeCycleStatus')
+        if ev['marker'] not in remote.get('snippet',{}).get('description','').splitlines():
+            # العلامة اختفت من الوصف بعد أن بثّنا إليه بنجاح (أرجح تعديل يدوي في الاستوديو).
+            # الرفع هنا كان يجعل الحدث عالقًا في closing للأبد ويحرق مقعدًا من السقف — لذا:
+            # بث حقيقي (was_live) ⇒ نُرسل الإنهاء ونتقاعل؛ غير مبدوء ⇒ أرشفة محلية دون مساس
+            # بالبث البعيد (الحارس ضد بثّ الغير يبقى صارمًا: لا حذف ولا تعديل بلا علامة).
+            if ev.get('was_live') and status in ('live','testing'):
+                self.api.call('liveBroadcasts/transition','POST',{'part':'id,status','id':ev['broadcast_id'],'broadcastStatus':'complete'})
+                self.log(ev['username'],'[WARN] علامة ملكية الحدث اختفت من الوصف (تعديل يدوي في الاستوديو؟)؛ أُرسل إنهاء البث لأن جلستنا بثّت إليه فعليًا')
+                self.archive_event(key,'completed_marker_lost');return True
+            self.log(ev['username'],'[WARN] علامة ملكية الحدث اختفت والحالة %s؛ أُرشفة محليًا دون مساس بالبث البعيد'%status)
+            self.archive_event(key,'marker_mismatch_'+str(status));return True
         if status in ('complete','revoked'):
             self.archive_event(key,status);return True
         if status in ('live','testing'):
             self.api.call('liveBroadcasts/transition','POST',{'part':'id,status','id':ev['broadcast_id'],'broadcastStatus':'complete'})
             self.event_note(key,'طلب إنهاء الحدث أُرسل؛ التحقق من اكتماله');return False
         # Never delete an event which actually started, even if local state missed the transition.
-        if status in ('created','ready') and not ev['was_live'] and not remote.get('snippet',{}).get('actualStartTime'):
+        # liveStarting يُدرَج هنا أيضًا: بثٌ اتصل به المُرسِل ثم مات قبل إطار واحد يبقى
+        # liveStarting مدةً طويلة على يوتيوب — بلا هذا الفرع يسقط الإنهاء في «انتظار
+        # اكتمال الانتقال» إلى ما لا نهاية ومقعد من السقف محروق (قياس 16:00: 24+ دقيقة).
+        if status in ('created','ready','liveStarting') and not ev['was_live'] and not remote.get('snippet',{}).get('actualStartTime'):
             self.api.call('liveBroadcasts','DELETE',{'id':ev['broadcast_id']})
             self.archive_event(key,'empty_deleted');return True
+        if status=='liveStarting':
+            self.api.call('liveBroadcasts/transition','POST',{'part':'id,status','id':ev['broadcast_id'],'broadcastStatus':'complete'})
+            self.event_note(key,'طلب إنهاء حدث بدأ فعليًا أُرسل من liveStarting؛ التحقق من اكتماله');return False
         self.event_note(key,'انتظار اكتمال انتقال حالة الحدث قبل إنهائه');return False
 
     # ---------- senders ----------
+    def clear_pacing(self, user=None, why='قرار المشغّل'):
+        """يُلغي تأجيل إعادة الاتصال (العقاب الآلي) — صراحةً وفي الاتجاهين.
+
+        العقاب وُضع ليمنع الآلة من النقر على حافة ترفض، لا ليمنع الإنسان من قرار. بلا هذا المفتاح
+        كان «تفعيل الأتمتة» أثناء النافذة يبتلعه retry_at ويظهر للمستخدم كأن زرّه لم يعمل.
+        """
+        keys = list(self.retry_at)
+        dropped = 0
+        for key in keys:
+            if user is None:
+                self.retry_at.pop(key, None); dropped += 1
+            else:
+                ev = self.journal.read()['events'].get(key) or {}
+                if ev.get('username') == user:
+                    self.retry_at.pop(key, None); dropped += 1
+        if user is None:
+            self.hammer.clear()
+        else:
+            self.hammer.pop(user, None)
+        if dropped:
+            self.log(user or 'system', '[WATCHDOG] أُلغي تأجيل إعادة الاتصال (%d حدث) — %s' % (dropped, why))
+        return dropped
+
     def start_sender(self,key):
+        # عقاب الوتيرة يجب أن يصمد أمام نقرات tick(): أي أن إعادة الاتصال المؤجّلة بسبب رفض
+        # الوجهة (187) لا تُبطلها دورة رصد جاءت بعد 15 ث. بدون هذا القفل يبقى التأجيل شكليًا
+        # لأن tick/drive_event يستدعيان start_sender كل دورة.
+        until=self.retry_at.get(key)
+        if until and time.monotonic()<until:
+            left=int(round(until-time.monotonic()))
+            # الصمت هنا هو بالضبط «بالانتظار بلا سبب» الذي شكا منه المستخدم: القفل صحيح لكن يجب
+            # أن يُرى. الكتابة مقنَّنة (كل 20 ث) لأن tick() يستدعي هذه الدالة كل دورة رصد.
+            if time.monotonic()-float(self._gate_note_at.get(key) or 0)>=20:
+                self._gate_note_at[key]=time.monotonic()
+                self.event_note(key,'إعادة الاتصال مؤجّلة %d ث (الوجهة أغلقت الاتصال ثلاث مرات والمصدر '
+                                    'يرسل)؛ «إيقاف ثم تفعيل الأتمتة» تُلغي التأجيل فورًا'%left)
+            return
+        if until:
+            # النافذة انتهت الآن: بلا هذا المسح تبقى الملاحظة مجمدة على آخر قيمة كُتبت داخل
+            # النافذة («مؤجّلة 17 ث» ظهرت في ثلاث عينات متباعدة بعد انتهاء نافذة 40 ث) —
+            # والبوابة لم تعد تعيد كتابتها ولا الاستقرار يمسحها إن لم يتحقق بعد. مسحٌ واحد
+            # بصمت، ثم يتكفل استقرار أول 25 ث بما تبقى من ملاحظات أخرى.
+            self.retry_at.pop(key,None)
+            self._gate_note_at.pop(key,None)
+            self.event_note(key,'')
+            _u=(self.journal.read()['events'].get(key) or {}).get('username')
+            if _u:self.log(_u,'[WATCHDOG] انتهت نافذة التأجيل؛ مُسح القفل والملاحظة المجمدة وعادت المحاولة')
         # FIX B: guard against 187 storm — don't push to RTMPS before YouTube ingest exists
         # Previously called unconditionally from tick()/drive_event before broadcast was bound/ready,
         # causing 7 ffmpeg failures in 5 min and 5:22 late start (~116s waste).
@@ -347,74 +631,395 @@ class ManagedYouTube:
             return
         if ev.get('youtube_status') in ('complete','revoked','created'):
             return
+        # FIX: tick() prunes destinations of accounts that vanished, and start_sender used to be
+        # called with a destination that had just been dropped — the thread died and the event
+        # went silent with no FFmpeg at all. Re-ensure the stream once, then fail visibly.
         destination=self.destinations.get(ev['username'])
-        if not destination:raise RuntimeError('عنوان إرسال الحدث غير مهيأ')
+        if not destination:
+            try:self.ensure_stream(ev['username'])
+            except Exception as e:
+                # OAuth ingest failed: video path may still use env RTMPS.
+                env=env_rtmp_destination()
+                if env:
+                    destination=env
+                    self.log(ev['username'],'[RELAY] OAuth ingest unavailable; using env RTMPS (metadata may be skipped)')
+                else:
+                    self.log(ev['username'],self.safe_error(e));return
+            else:
+                destination=self.destinations.get(ev['username'])
+        if not destination:
+            destination=env_rtmp_destination()
+        if not destination:
+            self.event_note(key,'عنوان إرسال غير مهيأ — اضبط YOUTUBE_RTMP_URL+YOUTUBE_STREAM_KEY أو OAuth')
+            return
+        env=env_rtmp_destination()
+        using_env=bool(env and destination==env)
+        if using_env and hub.env_key_busy(except_user=ev['username']):
+            self.log(ev['username'],'[RELAY] @%s skipped: env RTMPS already used by another broadcaster'%ev['username'])
+            self.event_note(key,'مفتاح RTMPS البيئي مشغول بمذيع آخر؛ لن نخلط بثّين على نفس المفتاح')
+            return
+        if hub.at_capacity(except_user=ev['username']):
+            self.log(ev['username'],'[RELAY] @%s waiting: at MAX_CONCURRENT_RELAYS=%d'%(ev['username'], max_concurrent_relays()))
+            return
+        if hub.busy(ev['username']):
+            return
+        # لا نلمس entry هنا: بعد موت خيط الإرسال تُبقي tick() القيد الميت في self.senders،
+        # و`entry['candidate']=None` على قيد ميت كان يرمي TypeError عند كل دورة مشغّل
+        # (هذا تحديدًا ما جمّد حدث viggoo313 على phase=bound مع output_seconds=0)،
+        # والمرسل نفسه يحفظ مرشّحه الحالي في Sender.current_candidate — لا حاجة للقيد.
         stop=threading.Event();sender=Sender(self.ffmpeg,self.log,self.headers_for)
+        # Give the sender a real codec probe so "copy" is chosen from the payload, not a label.
+        sender.set_probe(self.codec_probe)
+        # حين تبدأ الحافة بقبولنا فعلًا يُمسح العقاب وأثره — لا يُتركان حتى أول انقطاع لاحق
+        sender.on_stable=lambda u=ev['username']: self.mark_stream_stable(u)
+        sender.mode_override=self.send_mode_setting() or None
         thread=threading.Thread(target=self.sender_loop,
             args=(key,ev['username'],ev['room_id'],destination,stop,sender),daemon=True)
         self.senders[key]={'thread':thread,'stop':stop,'sender':sender}
+        if not hub.occupy(ev['username'],'oauth',sender=sender,thread=thread,room_id=ev.get('room_id') or '',title=ev.get('title') or '',dest='env' if using_env else 'oauth'):
+            self.senders.pop(key,None)
+            self.log(ev['username'],'[RELAY] @%s skipped duplicate session'%ev['username'])
+            return
+        self.log(ev['username'], '[RESTART] جلسة إرسال جديدة للحساب (خيط إشراف أُقلع من الصفر)')
         thread.start()
+    def restart_dead_senders(self):
+        """Restart a dead FFmpeg supervisor without waiting for the full scan interval.
+
+        Production 3e6f1b8: active_relays dropped 1→0 for ~10s then recovered on the
+        next tick. A dead thread used to sit idle until YOUTUBE_SCAN_SECONDS.
+        """
+        n=0
+        for key, entry in list(self.senders.items()):
+            th=entry.get('thread'); snd=entry.get('sender')
+            if th and th.is_alive():
+                continue
+            try:
+                if snd and snd.alive():
+                    continue
+            except Exception:
+                pass
+            ev=self.journal.read()['events'].get(key) or {}
+            if not ev or ev.get('closing'):
+                continue
+            # A first TikTok offline blip used to skip restart for the whole end_grace
+            # (40s) while FFmpeg was already dead — YouTube spinner with no publisher.
+            if ev.get('offline_since') and int(ev.get('offline_count') or 0)>=2:
+                continue
+            n+=1
+            self.log(ev.get('username') or key,'[RELAY] @%s sender thread dead; restart now'%(ev.get('username') or key))
+            self.start_sender(key)
+        return n
     def stop_sender(self,key):
         entry=self.senders.get(key)
         if not entry:return True
         entry['stop'].set()
         entry['sender'].terminate()
+        user=(self.journal.read()['events'].get(key) or {}).get('username')
         if entry['thread'].is_alive():
             entry['thread'].join(timeout=3)
             if entry['thread'].is_alive():return False
         self.senders.pop(key,None)
+        if user:hub.release(user,'oauth')
         return True
     def sender_loop(self,key,user,room_id,destination,stop,sender):
+        """Supervise one FFmpeg push: fail over between renditions, back off on repeated
+        failure, refresh the ranked sources when a signed URL has expired, and reconnect at
+        once when the source resolution changed. Exponential backoff replaces the fixed 15s
+        loop so a persistent fault stops hammering TikTok and YouTube."""
         restart_at=0.0
-        while not stop.is_set():
+        while not stop.is_set() and not self.shutdown.is_set():
             try:
-                obs=self.observe(user)
-                if obs['status']!='live' or obs['room_id']!=room_id:return
-                sources=self.video_sources(obs['sources'])
-                for candidate in sources:
-                    if stop.is_set():return
+                try:obs=self._observe(user, allow_hold=user not in self._skip_hold)
+                except Exception as e:
+                    # A TikTok fault (403/429, or no held observation to fall back on) says nothing
+                    # about the stream we are already pushing. Ending the sender here is what turned
+                    # a rate limit into 'فقدان المصدر' until the viewer left and came back — so a
+                    # healthy FFmpeg keeps running and we simply retry at the next cadence.
+                    self.log(user,'[MONITOR] تعذر تحديث مصدر الإرسال (رصد تيك توك)؛ نُبقي ما يعمل — '+self.safe_error(e)[:120])
+                    if sender.alive():
+                        if stop.wait(self._backoff(user)):return
+                        continue
+                    raise
+                st=obs.get('status')
+                try: pushing=bool(sender.alive())
+                except Exception: pushing=False
+                if st=='live':
+                    self._loop_miss.pop(user, None)
+                else:
+                    if st=='unknown':
+                        note='تيك توك لا يرجع مصادر لهذا الخادم الآن؛ الحدث محفوظ والمحاولة كل دورة رصد'
+                        if (self.journal.read()['events'].get(key) or {}).get('note')!=note:
+                            self.event_note(key,note)
+                    if pushing:
+                        self.log(user,'[MONITOR] @%s TikTok said %s; FFmpeg still pushing — wait for confirm'%(user, st or 'unknown'))
+                        if stop.wait(self._backoff(user)):return
+                        continue
+                    # Idle + one empty observe used to return immediately, occupy a new
+                    # supervisor, and flash YouTube. Confirm twice (engine-level, any user).
+                    if not self.sender_exit_on_observe(user, st, False):
+                        self.log(user,'[MONITOR] @%s TikTok %s while FFmpeg idle; confirm before exit'%(user, st or 'unknown'))
+                        if stop.wait(self._backoff(user)):return
+                        continue
+                    if st=='offline':
+                        self.log(user,'[OFFLINE] انتهى بث تيك توك؛ إيقاف الإرسال مع بقاء الحدث مفتوحًا للربط من جديد')
+                    return
+                new_room=str(obs.get('room_id') or '')
+                if new_room and room_id and new_room!=str(room_id):
+                    self.log(user,'[MONITOR] @%s room changed; keep YouTube event and refresh source'%user)
+                    room_id=new_room
+                session_started=time.monotonic()
+                candidates=self._select_source(user,obs)
+                if not candidates:
+                    self.log(user,'لا مرشح فيديو صالح لهذه الدورة؛ سيُحدَّث المصدر تلقائيًا')
+                    stop.wait(self._backoff(user));continue
+                sent=False
+                stalled=False
+                for candidate in candidates:
+                    if stop.is_set() or self.shutdown.is_set():return
+                    # الوجهة تُقرأ في كل دورة: لو تغيّر مفتاح الاستقبال (إعادة استخدام المصدر أو
+                    # إعادة ربط للحدث) بقي هذا الخيط يطرق الباب القديم بمفتاح قديم إلى الأبد.
+                    destination = self.destinations.get(user) or destination
                     try:
-                        if sender.send(user,candidate,destination,stop):break
-                    except TimebaseReset:
-                        # The source restarted its clock (TikTok CDN edge switch / stream restart).
-                        # Keeping the session would repeat the last frames and drop about half the
-                        # audio packets; a fresh session is the only fix. Measured in the lab:
-                        # 566/1130 audio packets lost without this, 1132/1130 with it.
-                        self.log(user,'أعاد مصدر تيك توك تعيين طوابع الزمن؛ فتح جلسة إرسال جديدة لتفادي تكرار الصورة وضياع الصوت')
-                        restart_at=time.monotonic();break
+                        self.log(user,'[RELAY] @%s starting (%s)'%(user,self._source_brief(candidate)))
+                        if sender.send(user,candidate,destination,stop):sent=True
+                    except RelayStartError as e:
+                        self.log(user,'[RELAY] @%s start failed; trying fallback (%s)'%(user,self.safe_error(e)[:90]))
+                        if candidate is not None:self.mark_unstable(user,candidate,'start failed')
+                        continue
+                    except SourceStalled as e:
+                        # Signed URLs in the hold cache are stale once bytes stop. Drop the
+                        # hold so the next observe is honest (real Offline vs PK blip).
+                        self._held.pop(user, None)
+                        self._skip_hold.add(user)
+                        ran=time.monotonic()-session_started
+                        self.log(user,'[WATCHDOG] @%s data stalled (%s)'%(user,self.safe_error(e)[:100]))
+                        if candidate is not None:
+                            self.mark_unstable(user,candidate,'stalled after %.0fs'%ran)
+                            nxt=candidates[candidates.index(candidate)+1] if candidate in candidates and candidates.index(candidate)+1<len(candidates) else None
+                            if nxt:
+                                self.log(user,'[SOURCE] @%s trying fallback source %s'%(user,self._source_brief(nxt)))
+                                continue
+                        stalled=True
+                        self._skip_probe_once[user]=True
+                        self.retry[user]=self.retry_min
+                        break
                     except FormatChanged:
                         # Source resolution/layout changed (PK round started or ended, app
                         # resumed). Reconnect straight away so YouTube re-detects the new size.
                         sender.note_format_change()
                         self.log(user,'تغيرت أبعاد صورة المصدر أثناء البث؛ إعادة الاتصال فورًا بمقاس جديد')
-                        restart_at=time.monotonic();break
-                    except Exception:self.log(user,'تعثر إرسال الفيديو؛ نفس الحدث سيُستخدم')
-            except Exception:self.log(user,'تعذر تحديث مصدر الإرسال؛ لا ننشئ حدثًا إضافيًا')
+                        restart_at=time.monotonic();sent=True;break
+                    except Exception as e:
+                        self.log(user,'تعثر إرسال الفيديو؛ نفس الحدث سيُستخدم — '+self.safe_error(e)[:160])
+                    if sent:break
+                self._note_early_exit(user, sender, time.monotonic() - session_started)
+                if stalled:
+                    # المصدر صامت الآن: دورة قصيرة ثم رصد جديد، لا نقر متواصل على CDN ميت.
+                    if stop.wait(0.5):return
+                    continue
+                self.retry[user]=self.retry_min if sent else min(self.retry_max,self._backoff(user)*2)
+                if sent and sender.alive():
+                    # FFmpeg owns the connection now; only watch for it ending.
+                    sender.wait_until(lambda:sender.alive(),stop)
+                    self.retry[user]=self.retry_min
+            except Exception as e:self.log(user,'تعذر تحديث مصدر الإرسال؛ لا ننشئ حدثًا إضافيًا — '+self.safe_error(e)[:160])
             # Skip the idle wait right after a resolution change; otherwise keep polling.
             if restart_at and time.monotonic()-restart_at<30:restart_at=0.0;continue
-            stop.wait(15)
+            gap=float(getattr(sender,'last_source_gap',0) or 0)
+            wait=0.5 if gap>=8 else self._backoff(user)
+            if stop.wait(wait):return
+    def mark_stream_stable(self, user):
+        """الحافة تقبل التدفق: تُرمى نافذة العقاب وملاحظتها وعدّادها. تُستدعى من المرسل عند أول
+        ≥25 ث مُسلَّمة، ومن `_note_early_exit` عند جلسة عاشت ≥25 ث — مسار واحد حتى لا يتباعد
+        التعريف: ما دام الإرسال يصل، لا يجوز أن تبقى على اللوحة كلمة «مؤجّلة».
+        """
+        # 25 ث مُسلَّمة تُثبت أن المسار الحالي يكفي: يُلغى تناوب النقل الذي فرضه الجوع
+        self.starve.pop(user, None)
+        self._skip_hold.discard(user)
+        cleared = 0
+        for k in list(self.retry_at):
+            if self.journal.read()['events'].get(k, {}).get('username') == user:
+                self.retry_at.pop(k, None)
+                cleared += 1
+        # المسح مشروط ببادئة كتابتنا: ملاحظات الرصد/الإنهاء ملك أصحابها لا نحن
+        for k, ev in self.journal.read()['events'].items():
+            if ev.get('username') == user and str(ev.get('note') or '').startswith('إعادة الاتصال مؤجّلة'):
+                self.event_note(k, '')
+                cleared += 1
+        if self.hammer.pop(user, None) is not None:
+            cleared += 1
+        if cleared:
+            self.retry[user] = self.retry_min
+            self.log(user, '[WATCHDOG] الاستقبال يقبل التدفق؛ مُسح تأجيل العقاب وأثره من اللوحة (النوافذ: %d)' % cleared)
+        return cleared
+
+    def _note_early_exit(self, user, sender, lasted):
+        """وتيرة إعادة الاتصال عند رفض الوجهة: يوتيوب يقفل الاتصال بعد ثوانٍ من كل محاولة
+        (رمز 187 أو قطعه من الخادم) — هذا رفض عند حافة الاستقبال لا صمت مصدر، والنقر كل 15ث
+        كان يُبقي الحدث «noData» ويحرق الوقت بلا فائدة. نُبطئ النقر تصاعديًا حتى 120ث، ونُصفّر
+        العدّ عند أول جلسة دامت ≥25ث (الاستقبال صار يقبلنا). صمت المصدر له مسار آخر: `stalled`."""
+        code = getattr(sender, 'last_exit_code', None)
+        if code is None:
+            return                              # لم تخرج العملية وحدَها: لا حكم على الوجهة
+        gap = float(getattr(sender, 'last_source_gap', 0.0) or 0.0)
+        if gap >= float(os.getenv('YOUTUBE_SOURCE_GAP_SUSPECT_SECONDS', '8')):
+            # جوع مصدر لا رفض وجهة: التأجيل هنا يطيل أمد الصمت الذي يراه المشاهدون. نُسرّع
+            # الرصد بدل ذلك (رابط FLV موقّع جديد) ونُبقي الوتيرة الطبيعية.
+            # جوعٌ موثّق بالقياس يزيد عدّاد التناوب: بعد جوعين يُقدَّم مرشح غير FLV (انظر _select_source)
+            self.starve[user] = int(self.starve.get(user) or 0) + 1
+            was = self.hammer.pop(user, None)
+            for k in list(self.retry_at):
+                self.retry_at.pop(k, None)
+            if was is not None or gap:
+                self.log(user, '[WATCHDOG] المصدر كان صامتًا %.0f ث قبل القفل (رمز %s): الجوع من جهة تيك توك — '
+                               'نُسرّع رصد رابط جديد بدل تأجيل إعادة الاتصال%s'
+                         % (gap, code, '؛ أُلغي تأجيل سابق' if was is not None else ''))
+            self.retry[user] = self.retry_min
+            return
+        if lasted >= 25:
+            # نفس الدالة التي يستدعيها المرسل وهو يعمل: نسخة واحدة من التعافي لا نسختان
+            self.mark_stream_stable(user)
+            return
+        n = self.hammer.get(user, 0) + 1
+        self.hammer[user] = n
+        # حالة الحدث تُبدّل الحكم: إن لم يكن قد شُغِّل بعد (ready/created) فالحافة لا تقبل نشرًا
+        # على حدث متوقف — الإغلاق عند ~12 ث هنا عرض لا علة، وتجديد المفتاح لن يغيّر شيئًا.
+        _evs = [ev for ev in self.journal.read()['events'].values() if ev.get('username') == user]
+        not_started = any(str(ev.get('youtube_status') or '') in ('ready', 'created') and not ev.get('was_live')
+                          for ev in _evs)
+        if not_started and n >= 3:
+            for k, ev in self.journal.read()['events'].items():
+                if ev.get('username') == user:
+                    # بنفس بادئة ملاحظاتنا حتى يمسحها mark_stream_stable عند أول تدفق مقبول
+                    self.event_note(k, 'إعادة الاتصال مؤجّلة: الحدث لم يُشغَّل على يوتيوب بعد (حاله %s) — '
+                                       'الحافة لا تقبل نشرًا على حدث متوقف؛ شغِّله من Studio أو سيُشغَّل '
+                                       'تلقائيًا عند streamStatus=active' % (ev.get('youtube_status') or '؟'))
+            if n == 3:
+                self.log(user, '[WATCHDOG] الحدث لم يبدأ بعد (youtube_status=%s): لا نُجدّد المفتاح — النشر '
+                               'لا يُقبل قبل تشغيل الحدث؛ سيُعاد المحاولة بوتيرة أبطأ حتى يبدأ'
+                         % (_evs[0].get('youtube_status') if _evs else '؟'))
+        if n == 3 and not not_started and gap < float(os.getenv('YOUTUBE_SOURCE_GAP_SUSPECT_SECONDS', '8')):
+            # المصدر يرسل والوجهة ما زالت تقفل: الشكّ في المفتاح لا في البث. نُجهّل العنوان ليُعاد
+            # قراءته من YouTube API في start_sender — قراءة واحدة، بلا إنشاء ولا تعديل حالة الحدث.
+            if self.destinations.pop(user, None):
+                # لا نكتفي بالتجهيل: start_sender يرجع مبكرًا ما دام الخيط حيًا، فالمسؤول عن
+                # إعادة القراءة هنا هو الخيط نفسه. قراءة واحدة من liveStreams تُعيد العنوان
+                # والمفتاح؛ فشلها لا يُلغي المحاولة (السبب قد يكون الحافة نفسها).
+                try:
+                    self.ensure_stream(user)
+                    self.log(user, '[WATCHDOG] ثلاث إغلاقات والمصدر يرسل: جُدِّد عنوان الاستقبال '
+                                   'ومفتاحه من YouTube API (' + str(len(self.destinations.get(user) or '')) + ' حرفًا)')
+                except Exception as e:
+                    self.log(user, '[WATCHDOG] تعذر تجديد عنوان الاستقبال: ' + self.safe_error(e)[:120])
+        if n >= 3:
+            # أرضية 20 ث × تصاعد هندسي: retry_min=1 في الصورة كان يجعل الطلعة الثالثة «2 ث»
+            # (لا شيء يتغيّر فعليًا)، لذا الحدّ الأدنى 20 ث ثم 40 و80 حتى 120.
+            wait = min(120.0, max(20.0, self.retry_min) * (2 ** (n - 3)))
+            self.retry[user] = max(self.retry.get(user, 0) or 0, wait)
+            for k in [k for k, ev in self.journal.read()['events'].items() if ev.get('username') == user]:
+                self.retry_at[k] = time.monotonic() + wait        # يقفل start_sender من tick() نفسه
+            self.log(user, '[WATCHDOG] الوجهة أغلقت الاتصال بعد %.0f ث (رمز %s) — المرة %d: تأجيل إعادة الاتصال إلى %d ث بدل النقر على حافة ترفض%s'
+                     % (lasted, code, n, int(self._backoff(user)),
+                        '؛ السبب المعلوم: الحدث لم يُشغَّل بعد' if not_started else ''))
+        return
+
+    def _backoff(self,user):
+        """Current supervisor wait for this account (never longer than YOUTUBE_RETRY_MAX)."""
+        return max(self.retry_min,min(self.retry_max,float(self.retry.get(user,self.retry_min) or self.retry_min)))
+    @staticmethod
+    def _source_magic(media):
+        return b'#EXTM3U' if media=='hls' else b'FLV'
     def probe(self,user,candidate):
-        # Check a readable FLV header before creating any public scheduled event.
+        """Check the payload's first bytes before creating any public scheduled event.
+
+        An FLV rendition must start with the 'FLV' signature, an HLS one with '#EXTM3U'
+        (TikTok's playlists are plain media playlists). Trusting the URL suffix — or the
+        caller's label — is exactly what made every .m3u8 source look broken.
+        """
+        media=(candidate or {}).get('media') or 'flv'
+        want=self._source_magic(media);got=bytearray()
         r=requests.get(candidate['url'],impersonate='chrome',
             headers={'Referer':'https://www.tiktok.com/',**self.headers_for(user)},stream=True,timeout=20)
         try:
-            r.raise_for_status();prefix=b''
+            r.raise_for_status()
             for chunk in r.iter_content():
-                prefix+=chunk
-                if len(prefix)>=3:return prefix[:3]==b'FLV'
+                got+=chunk
+                if len(got)>=len(want):return bytes(got[:len(want)])==want or (media=='hls' and bytes(got).startswith(b'#EXTM3U'))
             return False
         finally:r.close()
-    def _probe_ok(self,user,candidate):
-        # Why the probe failed matters: a blocked CDN edge, an expired URL and a non-FLV
-        # answer all look identical from the outside, and without the reason the account
-        # is skipped in silence (which is how a live stream ends up never broadcast).
-        try:
-            ok=self.probe(user,candidate)
-            self._probe_note='' if ok else 'الرابط لا يبدأ بترويسة FLV'
-            return ok
-        except Exception as e:
-            self._probe_note=self.safe_error(e);return False
+    def codec_probe(self,candidate):
+        """ffprobe the real payload; TikTok's labels describe the block, not what is served now.
 
+        Returns {'video':name,'audio':name} or None when the probe is impossible — the relay must
+        then keep its current mode rather than guess at a mismatch and burn CPU for nothing.
+        """
+        url=(candidate or {}).get('url')
+        if not (url and self.ffprobe):return None
+        args=[self.ffprobe,'-v','error','-show_entries','stream=codec_type,codec_name',
+            '-of','csv=p=0','-analyzeduration','3000000','-probesize','5000000']
+        if url.startswith(('http://','https://')):
+            # Local paths reject HTTP-only options, exactly like FFmpeg does.
+            args+=['-reconnect','1','-rw_timeout','10000000']
+            hdr=''.join('%s: %s\r\n'%(k,v) for k,v in
+                {'Referer':'https://www.tiktok.com/',
+                 **self.headers_for((candidate or {}).get('user'))}.items() if v)
+            if hdr:args+=['-headers',hdr]
+        try:
+            r=subprocess.run(args+['-i',url],capture_output=True,text=True,timeout=45)
+        except Exception:return None
+        found={}
+        # ffprobe orders csv fields alphabetically ("h264,video"), so parse by value, not index.
+        for line in (r.stdout or '').splitlines():
+            parts=[x.strip() for x in line.split(',') if x.strip()]
+            kind=next((i for i,x in enumerate(parts) if x in ('video','audio')),None)
+            if kind is None or len(parts)<2:continue
+            name=next((x for i,x in enumerate(parts) if i!=kind),'')
+            if name and not found.get(parts[kind]):found[parts[kind]]=name
+        return found if found.get('video') else None
+    @staticmethod
+    def _source_key(c):
+        return '|'.join([str(c.get('quality_name') or ''), str(c.get('media') or ''),
+                         str(c.get('codec') or ''), str(c.get('resolution') or '')])
+    @staticmethod
+    def _source_brief(c):
+        return str(c.get('brief') or c.get('label') or 'source')
+    def mark_unstable(self,user,candidate,why=''):
+        key=self._source_key(candidate)
+        self._unstable.setdefault(user,set()).add(key)
+        self.log(user,'[SOURCE] @%s source %s unstable%s'%(user,self._source_brief(candidate),(' — '+why) if why else ''))
+    def _select_source(self,user,obs):
+        """All relayable renditions, stable first. Never drop a working lower-quality source."""
+        candidates=self.video_sources(obs.get('sources') or [])
+        if not candidates:return []
+        bad=self._unstable.get(user) or set()
+        preferred=[];demoted=[]
+        for c in candidates:
+            (demoted if self._source_key(c) in bad else preferred).append(c)
+        if int(self.starve.get(user) or 0) >= 2:
+            _alt = next((c for c in preferred if c.get('media') != 'flv'), None)
+            if _alt:
+                preferred.remove(_alt); preferred.insert(0, _alt)
+                self.log(user, '[WATCHDOG] @%s FLV starved; trying fallback %s'%(user,str(_alt.get('media') or 'alt').upper()))
+        ordered=preferred+demoted
+        self.log(user,'[SOURCE] @%s selecting source (%d candidates)'%(user,len(ordered)))
+        if self._skip_probe_once.pop(user, False):
+            # After a stall, HTTP probe of every rendition took ~15s of relays=0 (measured).
+            return [{**c,'user':user} for c in ordered]
+        usable=[]
+        for c in ordered:
+            tagged={**c,'user':user}
+            try:
+                if self.probe(user,c):
+                    usable.append(tagged)
+            except Exception as e:
+                self._probe_note=self.safe_error(e)
+                continue
+        if not usable:
+            self._probe_note='فحص كل المرشحين فشل؛ سيُجرَّب التتابع على أي حال'
+            usable=[{**c,'user':user} for c in ordered]
+        if usable:
+            self.log(user,'[SOURCE] @%s selected %s'%(user,self._source_brief(usable[0])))
+        return usable
     def _republish_allowed(self,key,entry):
         """True when the earlier broadcast of this very session is over (so re-publishing is right)."""
         if time.time()-float(entry.get('ended_at') or 0)<float(os.getenv('YOUTUBE_REPUBLISH_AFTER','120')):
@@ -427,6 +1032,20 @@ class ManagedYouTube:
         life=((item.get('status') or {}).get('lifeCycleStatus') or '')
         return life not in ('live','liveStarting','testing')
 
+    def _log_throttled(self,user,msg,every=120):
+        # نفس فلسفة كتم السبام في app.py لكن للإمساك بالمصدر القديم: الرسالة المتطابقة
+        # للحساب نفسه تُكتب مرة كل «every» ثانية يليها عدد ما كُتم — نوافذ الحرمان الطويلة
+        # كانت تُغرق السجل بسطر كل ~33 ث (12 سطرًا في نافذة واحدة مرصودة).
+        now=time.monotonic()
+        # العمر داخل الرسالة يتغير كل استدعاء (100s⇒133s) فلا يكفي مقارنة السلسلة:
+        # المفتاح هو الرسالة بعد تسوية كل الأرقام إلى N.
+        key=''.join(ch if not ch.isdigit() else 'N' for ch in msg)
+        st=self._hold_notes.get(user)
+        if st and st[0]==key and now-st[1]<every:
+            st[2]+=1;return
+        out=msg+((' (كُتمت %d رسالة مطابقة خلال آخر %d ث)'%(st[2],every)) if st and st[2] else '')
+        self._hold_notes[user]=[key,now,0]
+        self.log(user,out)
     def _skip_note(self,user,text):
         # Log each distinct reason once per account: silence is what makes this class of
         # problem undiagnosable.
@@ -457,6 +1076,17 @@ class ManagedYouTube:
     def tick(self):
         d=self.journal.read()
         accounts=list(self.accounts())
+        # Destinations are in-memory but keyed by username forever: drop the ones whose
+        # account was removed from the app, otherwise a deleted broadcaster leaks its
+        # ingest URL+key here for the life of the process (and a re-added name could
+        # inherit a stale destination if its reusable stream was replaced).
+        for stale in [u for u in self.destinations if u not in accounts]:
+            self.destinations.pop(stale,None)
+        # Senders are keyed by session and normally stopped by finish_event. An event that was
+        # archived on another path would leave its thread (and its FFmpeg child) behind forever.
+        for stale in [k for k in self.senders if k not in d['events']]:
+            if not self.senders[stale]['thread'].is_alive() and not self.senders[stale]['sender'].alive():
+                self.senders.pop(stale,None)
         # 1) Close events that must close (user stop, disable, account removed).
         for key,ev in list(d['events'].items()):
             if ev.get('closing') or not d['enabled'] or ev['username'] not in accounts:
@@ -471,10 +1101,28 @@ class ManagedYouTube:
         for user in accounts:
             if active>=cap:capped=True;break
             if any(e['username']==user for e in d['events'].values()):continue
-            try:obs=self.observe(user)
+            # رفض الهوية (توكن منتهٍ) لا يُعالَج بوتيرة الرصد: كل دورة كانت تضرب تيك توك
+            # برفض مؤكد (~10/د على خمسة حسابات) وتُغرق السجل حتى وهو مكبوت. إيقاف لكل
+            # حساب بمقدار YOUTUBE_AUTH_PAUSE_SECONDS، يُمسح فورًا عند أول استجابة ليست
+            # رفض هوية — فتأخر التقاط جلسة بعد تجديد التوكن لا يتجاوز الإيقاف نفسه.
+            _ap=float(self.auth_pause.get(user) or 0)
+            if _ap and time.monotonic()<_ap:continue
+            try:obs=self._observe(user)
             except Exception as e:
-                self._skip_note(user,'تعذر رصد الجلسة: '+self.safe_error(e));continue
-            if obs['status']!='live':continue
+                _err=self.safe_error(e)
+                if 'رفض الجلسة' in _err:self.auth_pause[user]=time.monotonic()+float(os.getenv('YOUTUBE_AUTH_PAUSE_SECONDS','90'))
+                else:self.auth_pause.pop(user,None)
+                self._skip_note(user,'[MONITOR] تعذر رصد الجلسة: '+_err);continue
+            self.auth_pause.pop(user,None)
+            if obs['status']!='live':
+                # هذا هو المسار الوحيد الذي كان بلا أثر في السجل — وهو نفسه المسار الذي
+                # تخفي به تيك توك غرفةً حيّة عن IP مركز بيانات (قياس 12:15: الحساب حيّ
+                # من مصدر محايد والـSpace صمت تام). سطر عند تغيّر الحالة فقط، لا عند كل دورة.
+                if self.last_seen_status.get(user)!='offline':
+                    self.log(user,'[MONITOR] تيك توك يقول إن الحساب غير مباشر الآن')
+                self.last_seen_status[user]='offline'
+                continue
+            self.last_seen_status[user]=obs['status']
             key=user+':'+obs['room_id']
             if key in d['events']:continue
             entry=next((h for h in d['history'] if h.get('session_key')==key),None)
@@ -487,51 +1135,142 @@ class ManagedYouTube:
                     self._skip_note(user,'هذه الجلسة نُشرت سابقًا وبثّها السابق ما زال قائمًا؛ لا نكررها');continue
                 self.journal.change(lambda dd:dd.update(history=[h for h in dd['history'] if h.get('session_key')!=key]))
                 self.log(user,'بثّ سابق لنفس الجلسة انتهى؛ نعيد نشر الجلسة الحالية على يوتيوب')
+            # Fast confirmation: one extra fresh read in this same cycle (no extra interval).
+            try:
+                extra=self._observe(user,force=True,bypass_throttle=True)
+            except Exception:
+                extra=None
+            if extra and extra.get('status')=='live' and extra.get('room_id')==obs.get('room_id'):
+                obs=extra
+            elif extra and extra.get('status')!='live':
+                self.log(user,'[MONITOR] @%s LIVE candidate dropped (not confirmed)'%user)
+                continue
             candidates=self.video_sources(obs['sources'])
             if not candidates:
                 self._skip_note(user,'لا روابط فيديو متاحة لهذه الجلسة');continue
-            if not any(self._probe_ok(user,c) for c in candidates):
-                self._skip_note(user,'فحص رابط الفيديو فشل: '+str(getattr(self,'_probe_note','') or 'بلا تفاصيل'));continue
+            # Do not HTTP-probe here: a 8–20s probe per rendition blocked every other
+            # broadcaster's tick. sender_loop probes/selects in that account's thread.
             try:
+                self._last_obs={'username':user,'room_id':obs.get('room_id')}
                 self.ensure_stream(user)
                 if self.open_event(user,obs):active+=1
-            except Exception as e:self.log(user,self.safe_error(e))
+            except Exception as e:
+                _e=e
+                # 403 من يوتيوب (سقف البث/الصلاحية) ليست خطأً عابرًا: حدث مفتوح في planned
+                # بلا مفتاح يعني مقعدًا محروقًا من السقف وحالة مربكة على اللوحة. ملاحظة صريحة
+                # للمشغّل + إنهاء بنظام — والمذيع يُلتقط من جديد بحدث جديد في الدورة التالية.
+                if isinstance(e,APIError) and e.status==403:
+                    _lo=getattr(self,'_last_obs',{}) or {}
+                    self._youtube_rejected(user,str(_lo.get('room_id') or next((ev.get('room_id') for ev in self.journal.read()['events'].values() if ev.get('username')==user),'')),e.reason)
+                else:
+                    self.log(user,self.safe_error(e))
         # 3) Drive every open event independently.
         for key in list(self.journal.read()['events'].keys()):
             try:self.drive_event(key)
+            except APIError as e:
+                # نفس معالج رفض 403: حالة الإنتاج 20:09 — الحدث planned بلا broadcast_id
+                # وPOST liveBroadcasts يُرفض كل دورة مسح (سقف/صلاحية) بلا أي إغلاق.
+                if getattr(e,'status',0)==403:
+                    _ev=self.journal.read()['events'].get(key) or {}
+                    self._youtube_rejected(str(_ev.get('username') or key),_ev.get('room_id'),getattr(e,'reason',''))
+                else:self._event_error(key,e)
             except Exception as e:self._event_error(key,e)
         d=self.journal.read()
         if capped:self.set_status('بلغنا الحد الأقصى للأحداث المتزامنة ('+str(cap)+')؛ حسابات إضافية تنتظر فراغها')
         elif d['events']:self.set_status(str(len(d['events']))+' حدث/أحداث يوتيوب جارية')
         else:self.set_status('انتظار بث قابل للإرسال من الحسابات المفعلة')
+    def no_source_wait(self,key,user,obs):
+        """تصرّف الجلسة المباشرة التي لم تُرجع تيك توك مرشّحًا لها.
+
+        هذه الجملة — «الجلسة مستمرة؛ انتظار المصدر المحدد للجودة» — كانت تتجمّد عليها
+        البثوث عند الدخول في جولة PK أو الخروج منها: الاستجابة اللحظية لتيك توك بلا
+        stream blocks، فنقرأ كاش الرصد (15ث) وننتظر دورة المشغّل كاملة (30ث) قبل أن
+        نرى المصدر الجديد. هنا نقفز فوق الكاش برصدٍ طازج فورًا، ونعيد المحاولة بنافذة
+        مقصّرة (YOUTUBE_SOURCE_RETRY / YOUTUBE_START_RETRY)، ولا ننهي حدث مذيعٍ متصل
+        لأجل انتظار مصدر — الرابط لا يتغيّر ويوتيوب يبقى مستقبِلًا. يُرجع الرصد المستخدم
+        (طازجًا إن ظهر مصدر) ليكمل drive_event بلا return.
+        """
+        ev=self.journal.read()['events'].get(key)
+        if not ev:return obs
+        if ev['was_live']:
+            self.event_note(key,'لا مرشّحات من تيك توك الآن؛ رصد طازج وإعادة محاولة كل %dث — البث على يوتيوب مستمر'%self.source_retry)
+            fresh=self._observe(user,force=True)
+            if self.video_sources(fresh.get('sources') or []):
+                self.log(user,'[LIVE] عاد مصدر تيك توك بعد لحظة الجولة؛ نُعيد ربط الإرسال')
+                self.event_update(key,source_try_at=time.time(),resume_check_at=0,
+                    note='ظهر مصدر تيك توك؛ نُعيد ربط الإرسال في الدورة التالية')
+                return fresh
+            return obs
+        if time.time()-float(ev.get('created_at') or 0)>int(os.getenv('YOUTUBE_START_TIMEOUT','900')):
+            self.event_update(key,closing=True);self.finish_event(key);return obs
+        wait=max(5,int(os.getenv('YOUTUBE_START_RETRY',str(self.source_retry))))
+        if time.time()-float(ev.get('source_try_at') or 0)>=wait:
+            self.event_update(key,source_try_at=time.time())
+            try:
+                fresh=self._observe(user,force=True)
+            except Exception as e:
+                self.event_note(key,'لا مرشّحات بعد؛ رصد تيك توك فشل — '+self.safe_error(e)[:120]);return obs
+            if self.video_sources(fresh.get('sources') or []):
+                self.event_update(key,resume_check_at=0,note='ظهر مصدر تيك توك؛ نُعيد المحاولة في الدورة التالية')
+                self.log(user,'ظهر مصدر بعد الانتظار (كان الحدث معلّقًا على «انتظار المصدر»)')
+                return fresh
+        self.event_note(key,'الجلسة مستمرة؛ انتظار المصدر المحدد للجودة (محاولة كل %dث)'%wait)
+        return obs
+
     def drive_event(self,key):
         ev=self.journal.read()['events'].get(key)
         if not ev or ev.get('closing'):return
         user=ev['username']
-        obs=self.observe(user)
+        attention=self.needs_attention(key)
+        allow_hold=user not in self._skip_hold
+        entry=self.senders.get(key)
+        pushing=False
+        try:
+            if entry and entry.get('sender'):
+                pushing=bool(entry['sender'].alive())
+                age=float((entry['sender'].snapshot() or {}).get('source_age') or 0)
+                if age>=12:allow_hold=False
+        except Exception:
+            pushing=False
+        obs=self._observe(user,force=attention or not allow_hold,bypass_throttle=attention,allow_hold=allow_hold)
         if obs['status']=='offline':
-            self.stop_sender(key)
             ev=self.journal.read()['events'].get(key)
             if not ev:return
             count=int(ev.get('offline_count') or 0)+1;since=ev.get('offline_since') or time.time()
             self.event_update(key,offline_count=count,offline_since=since)
             gone=time.time()-float(since)
-            # Reuse mode: a broadcast which already went live stays open (enableAutoStop=false)
-            # so the streamer can come back — same session or a brand new one — on the same URL.
-            # The old 90s rule still closes broadcasts YouTube has already archived, or ones that
-            # were never public, and YOUTUBE_REUSE_IDLE keeps a sourceless event from lingering.
-            if ev.get('was_live') and gone<self.reuse_idle and self._broadcast_open(key,ev):
-                self.event_note(key,'المذيع غير متصل؛ نُبقي الحدث والرابط لإعادة الربط ('+str(int(max(0,self.reuse_idle-gone)//60))+' دقيقة متبقية)')
-                return
-            if count>=2 and gone>=self.end_grace:self.finish_event(key)
-            else:self.event_note(key,'تأكيد انتهاء جلسة تيك توك؛ مهلة قبل إنهاء يوتيوب')
+            # Do not kill FFmpeg on the first offline blip: YouTube then shows a loading
+            # spinner until the next sender start (measured on strongarmor: 35s silence +
+            # pid restart). Confirm with count+grace, then stop.
+            if count>=2 and gone>=self.end_grace:
+                if key not in self._offline_logged:
+                    self._offline_logged.add(key)
+                    self.log(user, '[OFFLINE] تيك توك أغلق الجلسة؛ أُوقف الإرسال ويُبقى الحدث للمراقبة')
+                self.log(user,'[RELAY] @%s stopping (TikTok LIVE ended)'%user)
+                self._unstable.pop(user,None)
+                self._live_confirm.pop(user,None)
+                self.finish_event(key)
+                self.log(user,'[CLEANUP] @%s complete'%user)
+                self.log(user,'[MONITOR] @%s waiting'%user)
+            else:
+                self.event_note(key,'تأكيد انتهاء جلسة تيك توك؛ مهلة قبل إنهاء يوتيوب')
+                if pushing:
+                    self.log(user,'[MONITOR] @%s TikTok offline blip; keep FFmpeg until confirmed'%user)
+                else:
+                    self.log(user,'[MONITOR] @%s TikTok offline; FFmpeg already idle — wait confirm'%user)
             return
         if obs['status']!='live':raise RuntimeError('حالة تيك توك غير مؤكدة؛ لا ننهي الحدث بسبب خطأ رصد')
+        self._offline_logged.discard(key)        # عاد المصدر: يُسمح بوسم انتقال جديد عند الإغلاق التالي
         if obs['room_id']!=ev['room_id']:
             # The broadcaster restarted the stream: TikTok hands out a new room id. If YouTube
             # still holds our broadcast open we keep it and only move the encoder to the new
             # source, so the watch URL does not change. Otherwise the old path applies.
-            if ev.get('was_live') and self._broadcast_open(key,ev):
+            # was_live is set a full poll after YouTube confirms 'live'; a rotation during that
+            # window used to close the event outright (and closing it mid-PK means the viewers
+            # lose the stream for good). A healthy running sender is just as good a proof that
+            # this is the same ongoing show, so accept either.
+            running=self.senders.get(key) is not None and self.senders[key]['thread'].is_alive()
+            if (ev.get('was_live') or running) and self._broadcast_open(key,ev):
                 self.stop_sender(key)
                 self.event_update(key,room_id=obs['room_id'],reused=int(ev.get('reused') or 0)+1,
                     reuse_from=ev['room_id'],resume_check_at=0,
@@ -544,20 +1283,19 @@ class ManagedYouTube:
         self.event_update(key,offline_since=None,offline_count=0)
         # FIX C: clear sticky transient error note once TikTok is reachable again (recovery)
         # Without this the 'التوقف عن الإنشاء لحماية الأحداث' message stayed 40 min.
-        if ev.get('note') and ('حماية الأحداث' in ev['note'] or 'خطأ داخلي' in ev['note'] or 'networkOrInvalidResponse' in ev['note']):
+        if self.is_fault_note(ev.get('note')):
             self._clear_stale_error_note(key)
             ev=self.journal.read()['events'].get(key)
             if not ev:return
         if not self.video_sources(obs['sources']):
-            if not ev['was_live'] and time.time()-ev['created_at']>int(os.getenv('YOUTUBE_START_TIMEOUT','900')):
-                self.event_update(key,closing=True);self.finish_event(key)
-            else:self.event_note(key,'الجلسة مستمرة؛ انتظار المصدر المحدد للجودة')
-            return
+            obs=self.no_source_wait(key,user,obs)
+            if not self.video_sources(obs['sources']):return
+
         if user not in self.destinations:
             self.ensure_stream(user)
             # recovery: stream succeeded after transient failure -> clear sticky note
             ev=self.journal.read()['events'].get(key)
-            if ev and ev.get('note') and ('حماية الأحداث' in ev['note'] or 'خطأ داخلي' in ev['note']):
+            if ev and self.is_fault_note(ev.get('note')):
                 self._clear_stale_error_note(key)
                 ev=self.journal.read()['events'].get(key)
         if not ev.get('bound'):
@@ -567,7 +1305,7 @@ class ManagedYouTube:
             if not ev or not ev.get('bound'):
                 return
             # FIX C: successful bind after transient TLS failure should clear the stuck note
-            if ev.get('note') and ('حماية الأحداث' in ev['note'] or 'خطأ داخلي' in ev['note']):
+            if self.is_fault_note(ev.get('note')):
                 self._clear_stale_error_note(key)
                 ev=self.journal.read()['events'].get(key)
             # FIX B: do NOT start sender here unconditionally. Fall through to gated check below
@@ -591,7 +1329,7 @@ class ManagedYouTube:
             life=remote.get('status',{}).get('lifeCycleStatus');self.event_update(key,youtube_status=life)
             ev=self.journal.read()['events'].get(key)
             # FIX C: successful remote fetch means transport recovered -> clear stuck error
-            if ev.get('note') and ('حماية الأحداث' in ev['note'] or 'خطأ داخلي' in ev['note'] or 'network' in ev['note']):
+            if self.is_fault_note(ev.get('note')):
                 self._clear_stale_error_note(key)
                 ev=self.journal.read()['events'].get(key)
         else:
@@ -604,7 +1342,7 @@ class ManagedYouTube:
                     self.event_update(key,closing=True);self.finish_event(key);return
                 life=remote.get('status',{}).get('lifeCycleStatus');self.event_update(key,youtube_status=life)
                 ev=self.journal.read()['events'].get(key)
-                if ev.get('note') and ('حماية الأحداث' in ev['note'] or 'خطأ داخلي' in ev['note']):
+                if self.is_fault_note(ev.get('note')):
                     self._clear_stale_error_note(key)
                     ev=self.journal.read()['events'].get(key)
             else:
@@ -615,7 +1353,7 @@ class ManagedYouTube:
         if life=='live':
             if not ev['was_live']:
                 self.event_update(key,was_live=True,phase='live')
-                self.log(user,'يوتيوب أكد أن الحدث مباشر: '+ev['broadcast_id'])
+                self.log(user,'[LIVE] يوتيوب أكد أن الحدث مباشر: '+ev['broadcast_id'])
             # Now safe to ensure sender is running; viewer already watching
             self.start_sender(key)
             self.stream_health(key,user,ev)
@@ -646,7 +1384,7 @@ class ManagedYouTube:
                 self.event_update(key,closing=True);self.finish_event(key)
             else:
                 # keep waiting note, but ensure error note is cleared
-                if ev.get('note') and ('حماية الأحداث' in ev['note'] or 'خطأ داخلي' in ev['note']):
+                if self.is_fault_note(ev.get('note')):
                     self.event_update(key, note='انتظار تأكيد استقبال يوتيوب قبل بدء الحدث')
                 elif not ev.get('note'):
                     self.event_note(key,'انتظار تأكيد استقبال يوتيوب قبل بدء الحدث')
@@ -676,15 +1414,24 @@ class ManagedYouTube:
             self.log(user,'يوتيوب يشخّص البث: '+text)
     def run_manager(self):
         checked=False
+        last_tick=0.0
         try:
             while not self.manager_stop.is_set():
                 delay=self.scan
                 try:
+                    now=time.monotonic()
                     with self.operations:
                         if not checked:self.check_channel();checked=True
-                        self.tick()
+                        if now-last_tick>=self.scan:
+                            self.tick()
+                            last_tick=now
+                        else:
+                            self.restart_dead_senders()
                     d=self.journal.read()
                     if not d['enabled'] and not d['events']:self.set_status('الأتمتة معطلة؛ لا إرسال ولا إنشاء أحداث')
+                    dead=any(not (e.get('thread') and e['thread'].is_alive()) for e in list(self.senders.values()))
+                    remain=self.scan-(time.monotonic()-last_tick)
+                    delay=2.0 if dead else max(1.0, min(self.scan, remain if remain>0 else self.scan))
                 except Exception as e:
                     text=self.safe_error(e)
                     if not isinstance(e,(APIError,RuntimeError,ValueError)):text+=' ('+type(e).__name__+')'

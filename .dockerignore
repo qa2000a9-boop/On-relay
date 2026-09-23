@@ -1,0 +1,9 @@
+# Nothing below this line belongs in the image: the build must be reproducible from sources only.
+.git
+.gitignore
+__pycache__/
+*.pyc
+storage/
+*.patch
+*.tar.gz
+deploy/

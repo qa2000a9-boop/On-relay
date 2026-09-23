@@ -12,10 +12,16 @@ class APIError(RuntimeError):
         self.reason=re.sub(r'[^a-zA-Z0-9_.-]','',str(reason))[:100] or 'unknown'
         super().__init__(f'YouTube API: {status or "network"} / {self.reason}')
 
-# V8 defaults: name/title/hashtags are pulled from the TikTok account itself.
-DEFAULT_SETTINGS={'name':'','privacy':'public','title':'{title}',
+# Default title is the live session clock in Asia/Baghdad, not the process start time.
+# Override with YOUTUBE_TITLE_TEMPLATE, e.g. "{broadcaster} | {date} {time}".
+_ENV_TITLE=os.getenv('YOUTUBE_TITLE_TEMPLATE','').strip()
+DEFAULT_TITLE=_ENV_TITLE or '{broadcaster} | {date} {time}'
+DEFAULT_SETTINGS={'name':'','privacy':'public','title':DEFAULT_TITLE,
     'description':'بث {name} المباشر\n👤 المذيع: {name} — @{username}\n🔗 https://www.tiktok.com/@{username}\n\n📅 {date} — ⏰ {time} بتوقيت بغداد\n{hashtags}'}
 OLD_DEFAULT_TITLE='{name} | بث مباشر | {date} — {time}'
+V8_DEFAULT_TITLE='{title}'
+LEGACY_NICK_TITLE='{nickname} | بث مباشر | {date} — {time}'
+FANCY_DEFAULT_TITLE='👑 {title} 👑 | 🔴 بث مباشر الآن بجودة عالية ✨'
 
 class Journal:
     """Schema 7: multiple concurrent events + one reusable ingestion stream per account."""
@@ -28,11 +34,23 @@ class Journal:
             self.data={'schema':7,'instance':uuid.uuid4().hex,'enabled':False,'channel':None,
                 'streams':{},'events':{},'history':[],'budget':{},'settings':dict(DEFAULT_SETTINGS)}
             self.change(lambda d:None)
-        except (ValueError,OSError) as e:raise RuntimeError('تعذر قراءة سجل أحداث يوتيوب؛ لا تحذفه. يلزم إصلاح التخزين لمنع التكرار') from None
+        except (ValueError,OSError):raise RuntimeError('تعذر قراءة سجل أحداث يوتيوب؛ لا تحذفه. يلزم إصلاح التخزين لمنع التكرار') from None
         if not isinstance(self.data,dict) or self.data.get('schema') not in (6,7):
             raise RuntimeError('سجل يوتيوب غير صالح؛ توقف آمن لمنع تكرار الأحداث')
         if self.data['schema']==6:
             self.data=self.migrate6(self.data)
+            self.change(lambda d:None)
+        # ترحيل قالب العنوان لكل الأعمار (V6/V7/V8): القالب الافتراضي غير المعدّل فقط
+        # يرقى للغلاف الفخم — أي قالب آخر كلمة المشغّل نفسها ولا يُمس أبدًا.
+        _st=self.data.get('settings')
+        if isinstance(_st,dict) and _st.get('title') in (OLD_DEFAULT_TITLE,V8_DEFAULT_TITLE,LEGACY_NICK_TITLE,FANCY_DEFAULT_TITLE):
+            _was_old=_st['title']==OLD_DEFAULT_TITLE
+            _st['title']=DEFAULT_SETTINGS['title']
+            if _was_old:_st['name']=''
+            self.change(lambda d:None)
+        # Env template always wins for new sessions when the operator set it.
+        if _ENV_TITLE and isinstance(_st,dict) and _st.get('title')!=_ENV_TITLE:
+            _st['title']=_ENV_TITLE
             self.change(lambda d:None)
     @staticmethod
     def migrate6(old):
@@ -47,9 +65,7 @@ class Journal:
                 streams[cur['username']]={'id':old.get('stream_id'),'pending':bool(old.get('stream_pending')),'legacy':True}
         settings=old.get('settings') if isinstance(old.get('settings'),dict) else {}
         clean={**DEFAULT_SETTINGS,**settings}
-        if clean.get('title')==OLD_DEFAULT_TITLE:
-            # Untouched V6/V7 default title -> switch to V8 per-account default.
-            clean['title']=DEFAULT_SETTINGS['title'];clean['name']=''
+        # (ترحيل القوالب الافتراضية القديمة يجري في __init__ لكل الملفات لا للـV6 وحدها)
         return {'schema':7,'instance':old.get('instance') or uuid.uuid4().hex,'enabled':bool(old.get('enabled')),
             'channel':old.get('channel'),'streams':streams,'events':events,
             'history':old.get('history') if isinstance(old.get('history'),list) else [],
@@ -101,7 +117,7 @@ class GoogleAPI:
                     else:reason=(err.get('errors') or [{}])[0].get('reason') or err.get('status') or 'httpError'
                 except Exception:reason='httpError'
                 raise APIError(e.code,reason) from None
-            except (URLError, TimeoutError, OSError, ValueError, ssl.SSLError, ssl.SSLWantReadError, ssl.SSLWantWriteError, ssl.SSLEOFError) as e:
+            except (URLError, TimeoutError, OSError, ValueError, ssl.SSLError, ssl.SSLWantReadError, ssl.SSLWantWriteError, ssl.SSLEOFError):
                 if attempt < max_attempts - 1:
                     # exponential backoff: 1s, 2s
                     time.sleep(1 * (2 ** attempt))
