@@ -760,9 +760,13 @@ class ManagedYouTube:
                         self.log(user,'[MONITOR] @%s TikTok %s while FFmpeg idle; confirm before exit'%(user, st or 'unknown'))
                         if stop.wait(self._backoff(user)):return
                         continue
+                    # Confirmed empty observe used to return here → occupy a new
+                    # supervisor (rst++) and flash YouTube. drive_event already
+                    # finish_event after count+grace; keep this thread until then.
                     if st=='offline':
-                        self.log(user,'[OFFLINE] انتهى بث تيك توك؛ إيقاف الإرسال مع بقاء الحدث مفتوحًا للربط من جديد')
-                    return
+                        self.log(user,'[OFFLINE] تيك توك بلا مصدر مؤكد؛ نبقي المشرف حتى يغلق الحدث — لا جلسة FFmpeg جديدة')
+                    if stop.wait(self._backoff(user)):return
+                    continue
                 new_room=str(obs.get('room_id') or '')
                 if new_room and room_id and new_room!=str(room_id):
                     self.log(user,'[MONITOR] @%s room changed; keep YouTube event and refresh source'%user)

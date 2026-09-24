@@ -78,7 +78,9 @@ check('tick does not HTTP-probe on discover', '_select_source' not in tick)
 check('pushing offline does not exit supervisor', not yt.sender_exit_on_observe('alice', 'offline', True))
 check('live observe does not exit supervisor', not yt.sender_exit_on_observe('alice', 'live', False))
 check('first idle offline stays', not yt.sender_exit_on_observe('bob', 'offline', False))
-check('second idle offline exits', yt.sender_exit_on_observe('bob', 'offline', False))
+check('second idle offline confirmed', yt.sender_exit_on_observe('bob', 'offline', False))
+loop = src.split('def sender_loop')[1].split('def mark_stream_stable')[0]
+check('idle confirmed offline does not return from sender_loop', "self.log(user,'[OFFLINE] انتهى بث تيك توك" not in loop and 'continue' in loop)
 
 print('\n%d passed, %d failed' % (passed, failed))
 sys.exit(1 if failed else 0)

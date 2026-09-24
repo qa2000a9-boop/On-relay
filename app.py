@@ -727,7 +727,8 @@ def health_public():
                     'relay_pid':rs.get('relay_pid'),'relay_alive':bool(rs.get('relay_alive')),
                     'room_id':tsk.get('room_id') or '','source':tsk.get('source') or '',
                     'restarts':rs.get('restarts') or 0,'dest':rs.get('relay_dest') or '',
-                    'last_error':tsk.get('last_error') or '','source_age':rs.get('source_age')})
+                    'last_error':tsk.get('last_error') or '','source_age':rs.get('source_age'),
+                    'output_seconds':rs.get('output_seconds') or 0})
     res=resource_snapshot()
     return {'application':'running','monitor':'running' if _monitor_alive.is_set() else 'stopped',
             'accounts':n,'enabled':enabled,'active_relays':active,
