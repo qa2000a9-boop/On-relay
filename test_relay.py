@@ -245,6 +245,15 @@ yt.probe=lambda user,c: True
 yt.video_sources=staticmethod(lambda sources: sources)
 sel=yt._select_source('bob', obs)
 check('TEST 7 fallback prefers non-unstable', sel and 'h264' in (sel[0].get('codec') or '').lower(), str([(c.get('quality_name'),c.get('codec')) for c in sel]))
+hls_obs={'status':'live','room_id':'1','sources':[
+    {'url':'https://x/a.flv','media':'flv','codec':'h264','quality_name':'hd','resolution':'720x1280','label':'hd flv','brief':'hd 720p H264'},
+    {'url':'https://x/a.m3u8','media':'hls','codec':'h264','quality_name':'hd','resolution':'720x1280','label':'hd hls','brief':'hd 720p H264 HLS'},
+]}
+yt.starve['bob']=1
+yt._unstable.pop('bob', None)
+sel=yt._select_source('bob', hls_obs)
+check('first FLV stall prefers HLS', sel and sel[0].get('media')=='hls', str([(c.get('media'),c.get('quality_name')) for c in (sel or [])]))
+yt.starve.pop('bob', None)
 
 # ---------- hub / env RTMPS without OAuth ----------
 from ingest import hub, env_rtmp_destination, format_session_title, rtmp_configured

@@ -795,11 +795,13 @@ class ManagedYouTube:
                         # hold so the next observe is honest (real Offline vs PK blip).
                         self._held.pop(user, None)
                         self._skip_hold.add(user)
+                        self.starve[user]=int(self.starve.get(user) or 0)+1
                         ran=time.monotonic()-session_started
                         self.log(user,'[WATCHDOG] @%s data stalled (%s)'%(user,self.safe_error(e)[:100]))
                         if candidate is not None:
                             self.mark_unstable(user,candidate,'stalled after %.0fs'%ran)
-                            nxt=candidates[candidates.index(candidate)+1] if candidate in candidates and candidates.index(candidate)+1<len(candidates) else None
+                            rest=candidates[candidates.index(candidate)+1:] if candidate in candidates else []
+                            nxt=next((c for c in rest if c.get('media')!='flv'), None) or (rest[0] if rest else None)
                             if nxt:
                                 self.log(user,'[SOURCE] @%s trying fallback source %s'%(user,self._source_brief(nxt)))
                                 continue
@@ -999,10 +1001,15 @@ class ManagedYouTube:
         preferred=[];demoted=[]
         for c in candidates:
             (demoted if self._source_key(c) in bad else preferred).append(c)
-        if int(self.starve.get(user) or 0) >= 2:
+        if int(self.starve.get(user) or 0) >= 1:
             _alt = next((c for c in preferred if c.get('media') != 'flv'), None)
+            if not _alt:
+                _alt = next((c for c in demoted if c.get('media') != 'flv'), None)
+                if _alt:
+                    demoted.remove(_alt)
             if _alt:
-                preferred.remove(_alt); preferred.insert(0, _alt)
+                if _alt in preferred: preferred.remove(_alt)
+                preferred.insert(0, _alt)
                 self.log(user, '[WATCHDOG] @%s FLV starved; trying fallback %s'%(user,str(_alt.get('media') or 'alt').upper()))
         ordered=preferred+demoted
         self.log(user,'[SOURCE] @%s selecting source (%d candidates)'%(user,len(ordered)))
