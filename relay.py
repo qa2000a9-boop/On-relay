@@ -477,7 +477,7 @@ class Sender:
         chunk_wait = min(read_timeout, max(1.0, self._stall_seconds() / 3.0)) if self._stall_seconds() else read_timeout
         pending = None
         reader = None
-        while not stop.is_set() and not sess['force_stop']:
+        while not stop.is_set() and not sess['force_stop'] and not sess.get('swap_source'):
             if time.monotonic() > deadline:
                 sess['error'] = 'انتهت مهلة الجلسة القصوى (%ds)' % int(sess['max_seconds'])
                 return
@@ -546,6 +546,62 @@ class Sender:
                 sess['format_changed'] = True
                 return
 
+    def _try_reattach(self, user, p, bridge, sess, stop, refresh, read_timeout, retries, response, pump):
+        """Close only the TikTok HTTP; keep FFmpeg stdin so YouTube does not see a new ingest.
+
+        Returns (new_response, new_pump) or None. Viewer cuts come from killing FFmpeg, not from
+        a 1–2 s TikTok URL refresh into the same process.
+        """
+        if not refresh or p is None or p.stdin is None or p.poll() is not None:
+            return None
+        if int(sess.get('reattaches') or 0) >= 8:
+            return None
+        sess['swapping'] = True
+        sess['swap_source'] = True
+        try:
+            if response:
+                try:
+                    response.close()
+                except (OSError, ValueError):
+                    pass
+            if pump is not None:
+                pump.join(timeout=float(os.getenv('YOUTUBE_PUMP_JOIN_SECONDS', '2')))
+            try:
+                cand = refresh()
+            except Exception as e:
+                self.log(user, '[RELAY] تعذر رصد مصدر بديل دون قطع يوتيوب (%s)' % type(e).__name__)
+                return None
+            if not cand or cand.get('media') == 'hls' or not cand.get('url'):
+                return None
+            try:
+                new_resp = requests.get(cand['url'],
+                                         headers={'Referer': 'https://www.tiktok.com/', **self.headers_for(user)},
+                                         impersonate='chrome', stream=True,
+                                         timeout=(10, read_timeout))
+                new_resp.raise_for_status()
+            except Exception as e:
+                self.log(user, '[RELAY] فشل فتح مصدر تيك توك البديل (%s)' % type(e).__name__)
+                return None
+            bridge.reconnect()
+            sess['ended'] = False
+            sess['error'] = ''
+            sess['stall_reason'] = ''
+            sess['force_stop'] = False
+            sess['timeouts'] = 0
+            sess['last'] = time.monotonic()
+            sess['reattaches'] = int(sess.get('reattaches') or 0) + 1
+            self.current_candidate = cand
+            self.set(source=cand.get('label') or cand.get('brief') or '', stalled=False)
+            new_pump = threading.Thread(target=self._pump_source,
+                                        args=(new_resp, p, bridge, stop, sess, read_timeout, retries),
+                                        daemon=True)
+            new_pump.start()
+            self.log(user, '[RELAY] أُعيد توصيل تيك توك على نفس جلسة يوتيوب — بلا قتل FFmpeg')
+            return new_resp, new_pump
+        finally:
+            sess['swap_source'] = False
+            sess['swapping'] = False
+
     def _teardown(self, user, p, response, sess, stop, reason):
         """إنهاء مرتب — FFmpeg أولًا ثم الأنبوب ثم المصدر، مع wait محدود ثم kill.
 
@@ -613,7 +669,7 @@ class Sender:
         codes = [c for c in codes if c]
         self.log(user, '[CLEANUP] أُوقف FFmpeg (%s%s)' % (reason, '؛ رمز الخروج ' + ','.join(map(str, codes)) if codes else ''))
 
-    def send(self, user, candidate, destination, stop):
+    def send(self, user, candidate, destination, stop, refresh=None):
         """Push one rendition until it dies, the source stalls, or `stop` is set.
 
         الإشراف هنا على **البيانات** لا على العمليات: FFmpeg يبقى حيًا ومسرورًا وهو جالس
@@ -701,6 +757,7 @@ class Sender:
                                 progress['seconds'] = seconds
                                 progress['last'] = time.monotonic()
                                 sess['ff_last'] = time.monotonic()  # ليس دليلاً على المصدر إلا في HLS
+                                sess['reattaches'] = 0
                                 self.set(status='FFmpeg يرسل — تحقق من معاينة YouTube Studio',
                                          output_seconds=round(seconds, 1), last_output_at=time.time(),
                                          stalled=False)
@@ -734,7 +791,12 @@ class Sender:
                 # حيًا ويوتيوب يبقى على آخر ثانية — وهذا هو التعليق الذي شكا منه المستخدم.
                 # في HLS يستحيل القياس إلا على FFmpeg (هو من يفتح القائمة)، فنقبل تقدّمه.
                 _fresh = (sess['ff_last'] if response is None else sess['last'])
-                if stall_limit and now - _fresh > stall_limit:
+                if stall_limit and not sess.get('swapping') and now - _fresh > stall_limit:
+                    attached = self._try_reattach(user, p, bridge, sess, stop, refresh,
+                                                  read_timeout, retries, response, pump)
+                    if attached:
+                        response, pump = attached
+                        continue
                     # نُفيق الخيط أولًا (قد يكون محبوسًا في write على أنبوب ممتلئ)، ثم نرفع:
                     # إغلاق stdin يجعل FFmpeg يرى EOF ويتوقف بلطف بدل SIGKILL.
                     sess['force_stop'] = True

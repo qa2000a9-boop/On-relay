@@ -785,7 +785,7 @@ class ManagedYouTube:
                     destination = self.destinations.get(user) or destination
                     try:
                         self.log(user,'[RELAY] @%s starting (%s)'%(user,self._source_brief(candidate)))
-                        if sender.send(user,candidate,destination,stop):sent=True
+                        if sender.send(user,candidate,destination,stop, refresh=lambda: self._refresh_flv(user)):sent=True
                     except RelayStartError as e:
                         self.log(user,'[RELAY] @%s start failed; trying fallback (%s)'%(user,self.safe_error(e)[:90]))
                         if candidate is not None:self.mark_unstable(user,candidate,'start failed')
@@ -993,6 +993,24 @@ class ManagedYouTube:
         key=self._source_key(candidate)
         self._unstable.setdefault(user,set()).add(key)
         self.log(user,'[SOURCE] @%s source %s unstable%s'%(user,self._source_brief(candidate),(' — '+why) if why else ''))
+    def _refresh_flv(self,user):
+        """Fresh TikTok FLV for splicing into the same FFmpeg stdin. None → caller may tear down.
+
+        HLS cannot be spliced into an already-open pipe:0 session. Stale held URLs are
+        why the previous bytes stopped, so hold is skipped.
+        """
+        self._held.pop(user, None)
+        self._skip_hold.add(user)
+        try:
+            obs=self._observe(user, force=True, bypass_throttle=True, allow_hold=False)
+        except Exception:
+            return None
+        if (obs or {}).get('status')!='live':
+            return None
+        for c in self._select_source(user, obs) or []:
+            if c.get('media')!='hls' and c.get('url'):
+                return c
+        return None
     def _select_source(self,user,obs):
         """All relayable renditions, stable first. Never drop a working lower-quality source."""
         candidates=self.video_sources(obs.get('sources') or [])

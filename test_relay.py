@@ -390,6 +390,27 @@ last_i=pump.find("sess['last'] = time.monotonic()", pump.find('def _pump_source'
 check('empty FLV chunks do not refresh last', empty_i!=-1 and last_i!=-1 and empty_i<last_i, 'empty=%s last=%s'%(empty_i,last_i))
 td=pump.split('def _teardown')[1].split('def send')[0]
 check('teardown does not stop supervisor Event', 'stop.set()' not in td and "sess['force_stop']" in td)
+check('send keeps FFmpeg via refresh reattach', 'def _try_reattach' in pump and 'def send(self, user, candidate, destination, stop, refresh=None)' in pump)
+check('sender_loop passes refresh callback', 'refresh=lambda: self._refresh_flv(user)' in mgr_src)
+from flv_bridge import FLVBridge
+def _flv_avc(ts=0, seq=False, payload=b'\x00'):
+    if seq:
+        body=bytes([0x17, 0, 0, 0, 0])+b'cfgX'+payload
+    else:
+        body=bytes([0x17, 1, 0, 0, 0])+payload
+    size=len(body)
+    hdr=bytes([9])+size.to_bytes(3,'big')+bytes([(ts>>16)&255,(ts>>8)&255,ts&255,(ts>>24)&255,0,0,0])
+    return hdr+body+(11+size).to_bytes(4,'big')
+def _file(tags):
+    return b'FLV\x01\x05'+(9).to_bytes(4,'big')+b'\x00\x00\x00\x00'+tags
+br=FLVBridge(detect_format_change=True)
+out1=br.feed(_file(_flv_avc(0, seq=True)+_flv_avc(40, seq=False)))
+check('first FLV emits file header', out1.startswith(b'FLV'))
+last_before=br.last_out_ts
+br.reconnect()
+out2=br.feed(_file(_flv_avc(0, seq=True)+_flv_avc(40, seq=False, payload=b'\x01')))
+check('reconnect drops second FLV header', bool(out2) and not out2.startswith(b'FLV'), repr(out2[:8]))
+check('reconnect DTS stays monotonic', br.last_out_ts is not None and last_before is not None and br.last_out_ts>last_before, 'before=%s after=%s'%(last_before, br.last_out_ts))
 check('health version is stall12', any(x in str(h.get('version') or '') for x in ('multi','guard','v2.')), str(h.get('version')))
 
 # first TikTok offline blip must not kill FFmpeg (YouTube spinner root cause)
