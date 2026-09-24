@@ -554,7 +554,11 @@ class Sender:
         بالضبط ما كان يُبقي جلسة ميتة محتلةً لمكان الحدث).
         """
         sess['force_stop'] = True
-        stop.set()                            # يوقظ كل من ينتظر على stop في هذه الجلسة
+        # Do NOT set the supervisor `stop` Event here. That Event means "end the
+        # whole account thread" (user stop / finish_event). Setting it on every
+        # stall/format-change made sender_loop return, occupy a new FFmpeg, and
+        # flash the YouTube spinner (measured on On @aboodi1994: age≈12s → rst++).
+        # The pump watches sess['force_stop'] + stdin close.
         if p is not None:
             try:
                 if p.stdin:

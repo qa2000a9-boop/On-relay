@@ -379,6 +379,8 @@ pump=(ROOT/'relay.py').read_text()
 empty_i=pump.find("if not chunk:")
 last_i=pump.find("sess['last'] = time.monotonic()", pump.find('def _pump_source'))
 check('empty FLV chunks do not refresh last', empty_i!=-1 and last_i!=-1 and empty_i<last_i, 'empty=%s last=%s'%(empty_i,last_i))
+td=pump.split('def _teardown')[1].split('def send')[0]
+check('teardown does not stop supervisor Event', 'stop.set()' not in td and "sess['force_stop']" in td)
 check('health version is stall12', any(x in str(h.get('version') or '') for x in ('multi','guard','v2.')), str(h.get('version')))
 
 # first TikTok offline blip must not kill FFmpeg (YouTube spinner root cause)
