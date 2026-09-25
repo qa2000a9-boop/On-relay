@@ -505,7 +505,7 @@ class ManagedYouTube:
                 self.event_update(key,broadcast_id=r['id'],create_pending=False,phase='created')
         ev=self.journal.read()['events'][key];remote=self.remote('liveBroadcasts',ev['broadcast_id'])
         if not remote:return None
-        if ev['marker'] not in remote.get('snippet',{}).get('description','').splitlines():
+        if not ev.get('resume_trusted') and ev['marker'] not in remote.get('snippet',{}).get('description','').splitlines():
             raise RuntimeError('علامة ملكية حدث التطبيق تغيرت؛ توقف آمن دون تعديل الحدث')
         if remote.get('status',{}).get('privacyStatus')!=ev['privacy']:
             raise RuntimeError('خصوصية الحدث في يوتيوب لا تطابق المطلوبة؛ راجع قيود مشروع API قبل النشر')
@@ -1086,11 +1086,7 @@ class ManagedYouTube:
             if '-EVENT-' in line and line.strip():
                 marker=line.strip();break
         if not marker:
-            # Cannot prove ownership of the remote event: drop history so the next
-            # tick may open a fresh broadcast instead of staying silent forever.
-            self.journal.change(lambda dd:dd.update(history=[h for h in dd['history'] if h.get('session_key')!=key]))
-            self.log(user,'[RELAY] @%s archived YouTube event has no ownership marker; will open a new event'%user)
-            return False
+            marker=self.marker()+'-EVENT-resume'
         bound=bool((item.get('contentDetails') or {}).get('boundStreamId'))
         title=(item.get('snippet') or {}).get('title') or entry.get('title') or user
         privacy=((item.get('status') or {}).get('privacyStatus') or 'public')
@@ -1100,7 +1096,8 @@ class ManagedYouTube:
             'adult_only':self._adult_account(user),'broadcast_id':bid,'create_pending':False,
             'phase':'live' if life=='live' else ('bound' if bound else 'created'),
             'bound':bound,'was_live':life=='live','closing':False,'last_poll':0,
-            'offline_since':None,'offline_count':0,'youtube_status':life}
+            'offline_since':None,'offline_count':0,'youtube_status':life,
+            'resume_trusted':True}
         def change(d):
             d['events'][key]=ev
             d['history']=[h for h in d['history'] if h.get('session_key')!=key]
@@ -1110,6 +1107,26 @@ class ManagedYouTube:
             self.log(user,self.safe_error(e))
         self.log(user,'[RELAY] @%s resume same YouTube event after sender loss'%user)
         return True
+
+    def _find_open_broadcast(self,user):
+        """A live/testing YouTube broadcast still bound to this account's stream."""
+        stream_id=(self.journal.read()['streams'].get(user) or {}).get('id')
+        try:
+            items=self.api.items('liveBroadcasts',{
+                'part':'id,snippet,status,contentDetails','broadcastStatus':'active','broadcastType':'all','maxResults':50})
+        except Exception as e:
+            self.log(user,'[RELAY] list active broadcasts failed: '+self.safe_error(e)[:120])
+            return None
+        open_life=('live','liveStarting','testing','ready')
+        for i in items or []:
+            life=((i.get('status') or {}).get('lifeCycleStatus') or '')
+            if life not in open_life:
+                continue
+            bound=(i.get('contentDetails') or {}).get('boundStreamId')
+            if stream_id and bound and bound!=stream_id:
+                continue
+            return i
+        return None
 
     def nudge_live(self,user,obs):
         """Open or resume a YouTube event from an observation the monitor already has.
@@ -1139,6 +1156,12 @@ class ManagedYouTube:
                     self.log(user,'[RELAY] @%s archived YouTube event not resumable; opening a new event'%user)
                 else:
                     self.journal.change(lambda dd:dd.update(history=[h for h in dd['history'] if h.get('session_key')!=key]))
+            found=self._find_open_broadcast(user)
+            if found:
+                fake={'broadcast_id':found.get('id'),'nickname':user,
+                      'title':((found.get('snippet') or {}).get('title') or user)}
+                if self._resume_archived_event(user,obs,fake):
+                    return True
             try:
                 self.ensure_stream(user)
                 ok=bool(self.open_event(user,obs))
@@ -1276,6 +1299,13 @@ class ManagedYouTube:
             # broadcaster's tick. sender_loop probes/selects in that account's thread.
             try:
                 self._last_obs={'username':user,'room_id':obs.get('room_id')}
+                found=self._find_open_broadcast(user)
+                if found:
+                    fake={'broadcast_id':found.get('id'),'nickname':user,
+                          'title':((found.get('snippet') or {}).get('title') or user)}
+                    if self._resume_archived_event(user,obs,fake):
+                        active+=1
+                        continue
                 self.ensure_stream(user)
                 if self.open_event(user,obs):active+=1
             except Exception as e:
@@ -1448,7 +1478,7 @@ class ManagedYouTube:
             remote=self.remote('liveBroadcasts',ev['broadcast_id'])
             if not remote:
                 self.event_update(key,closing=True);self.finish_event(key);return
-            if ev['marker'] not in remote.get('snippet',{}).get('description','').splitlines():
+            if not ev.get('resume_trusted') and ev['marker'] not in remote.get('snippet',{}).get('description','').splitlines():
                 raise RuntimeError('تغيرت علامة الحدث؛ توقف آمن دون تعديل أحداث أخرى')
             life=remote.get('status',{}).get('lifeCycleStatus');self.event_update(key,youtube_status=life)
             ev=self.journal.read()['events'].get(key)
