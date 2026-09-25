@@ -1111,6 +1111,40 @@ class ManagedYouTube:
         self.log(user,'[RELAY] @%s resume same YouTube event after sender loss'%user)
         return True
 
+    def nudge_live(self,user,obs):
+        """Open or resume a YouTube event from an observation the monitor already has.
+
+        The manager tick used to re-read TikTok and sometimes get offline while
+        /health already showed LIVE with sources — then it waited forever.
+        """
+        if not obs or obs.get('status')!='live' or not obs.get('room_id'):
+            return False
+        if not self.video_sources(obs.get('sources') or []):
+            return False
+        with self.operations:
+            d=self.journal.read()
+            if not d.get('enabled'):
+                return False
+            if any(e.get('username')==user for e in d['events'].values()):
+                return False
+            if len(d['events'])>=self.max_events:
+                return False
+            key=user+':'+str(obs['room_id'])
+            entry=next((h for h in d['history'] if h.get('session_key')==key),None)
+            if entry is not None:
+                if not self._republish_allowed(key,entry):
+                    return bool(self._resume_archived_event(user,obs,entry))
+                self.journal.change(lambda dd:dd.update(history=[h for h in dd['history'] if h.get('session_key')!=key]))
+            try:
+                self.ensure_stream(user)
+                ok=bool(self.open_event(user,obs))
+                if ok:
+                    self.log(user,'[RELAY] @%s YouTube event opened from monitor LIVE'%user)
+                return ok
+            except Exception as e:
+                self.log(user,self.safe_error(e))
+                return False
+
     def _log_throttled(self,user,msg,every=120):
         # نفس فلسفة كتم السبام في app.py لكن للإمساك بالمصدر القديم: الرسالة المتطابقة
         # للحساب نفسه تُكتب مرة كل «every» ثانية يليها عدد ما كُتم — نوافذ الحرمان الطويلة

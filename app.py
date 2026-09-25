@@ -662,6 +662,11 @@ def _check_account(user):
             log(user,'[MONITOR] @%s session/room changed; source will be refreshed'%user)
     _set_state(user,'LIVE','LIVE',**extra)
     _maybe_start_direct(user, obs)
+    if _oauth_automation_on() and not hub.busy(user) and (obs.get('sources') or []):
+        try:
+            youtube.nudge_live(user, obs)
+        except Exception:
+            log(user,'[RELAY] @%s youtube nudge failed'%user)
 
 def monitor_loop():
     """Global monitor: every enabled account in parallel. One fault never blocks the rest."""
@@ -741,6 +746,11 @@ def health_public():
         skip=getattr(youtube,'_skip_last',None) or {}
         if skip:
             y_skip='; '.join('%s: %s'%(u,str(t)[:80]) for u,t in list(skip.items())[-3:])[:200]
+        try:
+            acc=list(youtube.accounts() or [])
+            y_skip=(y_skip+(' | accounts='+','.join(acc)[:80])).strip(' |')
+        except Exception:
+            pass
     except Exception:
         pass
     return {'application':'running','monitor':'running' if _monitor_alive.is_set() else 'stopped',
