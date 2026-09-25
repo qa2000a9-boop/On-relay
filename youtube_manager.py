@@ -1061,6 +1061,56 @@ class ManagedYouTube:
         life=((item.get('status') or {}).get('lifeCycleStatus') or '')
         return life not in ('live','liveStarting','testing')
 
+    def _resume_archived_event(self,user,obs,entry):
+        """Re-open the journal event when YouTube is still live but FFmpeg is gone.
+
+        History + enableAutoStop=false is a deadlock: the broadcast stays live,
+        _republish_allowed refuses a second event, and nobody reattaches a publisher.
+        Restore the same broadcast_id so the watch URL does not change.
+        """
+        if not obs.get('room_id'):return False
+        key=user+':'+str(obs.get('room_id') or '')
+        if self.journal.read()['events'].get(key):
+            return True
+        bid=entry.get('broadcast_id')
+        if not bid:return False
+        try:item=self.remote('liveBroadcasts',bid)
+        except Exception:return False
+        if not item:return False
+        life=((item.get('status') or {}).get('lifeCycleStatus') or '')
+        if life in ('complete','revoked',''):
+            return False
+        desc=(item.get('snippet') or {}).get('description') or ''
+        marker=''
+        for line in desc.splitlines():
+            if '-EVENT-' in line and line.strip():
+                marker=line.strip();break
+        if not marker:
+            # Cannot prove ownership of the remote event: drop history so the next
+            # tick may open a fresh broadcast instead of staying silent forever.
+            self.journal.change(lambda dd:dd.update(history=[h for h in dd['history'] if h.get('session_key')!=key]))
+            self.log(user,'[RELAY] @%s archived YouTube event has no ownership marker; will open a new event'%user)
+            return False
+        bound=bool((item.get('contentDetails') or {}).get('boundStreamId'))
+        title=(item.get('snippet') or {}).get('title') or entry.get('title') or user
+        privacy=((item.get('status') or {}).get('privacyStatus') or 'public')
+        ev={'username':user,'room_id':obs.get('room_id') or '','session_key':key,'marker':marker,
+            'nickname':entry.get('nickname') or user,'live_title':'','title':title,'description':desc,
+            'privacy':privacy,'created_at':time.time(),'note':'استئناف الإرسال على نفس حدث يوتيوب',
+            'adult_only':self._adult_account(user),'broadcast_id':bid,'create_pending':False,
+            'phase':'live' if life=='live' else ('bound' if bound else 'created'),
+            'bound':bound,'was_live':life=='live','closing':False,'last_poll':0,
+            'offline_since':None,'offline_count':0,'youtube_status':life}
+        def change(d):
+            d['events'][key]=ev
+            d['history']=[h for h in d['history'] if h.get('session_key')!=key]
+        self.journal.change(change)
+        try:self.ensure_stream(user)
+        except Exception as e:
+            self.log(user,self.safe_error(e))
+        self.log(user,'[RELAY] @%s resume same YouTube event after sender loss'%user)
+        return True
+
     def _log_throttled(self,user,msg,every=120):
         # نفس فلسفة كتم السبام في app.py لكن للإمساك بالمصدر القديم: الرسالة المتطابقة
         # للحساب نفسه تُكتب مرة كل «every» ثانية يليها عدد ما كُتم — نوافذ الحرمان الطويلة
@@ -1161,6 +1211,9 @@ class ManagedYouTube:
                 # restart archives the event while the streamer is still live, and the stream
                 # then never returns to YouTube.
                 if not self._republish_allowed(key,entry):
+                    if self._resume_archived_event(user,obs,entry):
+                        active+=1
+                        continue
                     self._skip_note(user,'هذه الجلسة نُشرت سابقًا وبثّها السابق ما زال قائمًا؛ لا نكررها');continue
                 self.journal.change(lambda dd:dd.update(history=[h for h in dd['history'] if h.get('session_key')!=key]))
                 self.log(user,'بثّ سابق لنفس الجلسة انتهى؛ نعيد نشر الجلسة الحالية على يوتيوب')

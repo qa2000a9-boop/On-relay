@@ -1270,6 +1270,47 @@ mgr.hammer.clear(); mgr.retry_at.clear(); mgr.retry.clear()
 check('N: الرمز يُقرأ من حالة المرسل (relay.last_exit_code) لا من السجل فقط',
       hasattr(relay.Sender(FF, lambda u, m: None, lambda u: {}), 'last_exit_code'), '')
 
+# N23: history + YouTube still live must resume the same broadcast, not skip forever.
+_pre23 = mgr.accounts, mgr._observe, mgr.ensure_stream, mgr.drive_event, mgr.remote, mgr.open_event
+_logs23 = []
+_orig_log23 = mgr.log
+mgr.log = lambda u, m: _logs23.append(str(m))
+def _obs23(u, *a, **k):
+    return {'status': 'live', 'room_id': 'R23',
+            'sources': [{'url': 'https://x/a.flv', 'media': 'flv', 'codec': 'h264', 'label': 'hd'}],
+            'nickname': u, 'live_title': ''}
+def _remote23(resource, rid):
+    return {'id': rid,
+            'snippet': {'title': 'same', 'description': 'x\nQUSAI-AUTO-x-EVENT-abc\n'},
+            'status': {'lifeCycleStatus': 'live', 'privacyStatus': 'public'},
+            'contentDetails': {'boundStreamId': 's1'}}
+mgr.accounts = lambda: ['u23']
+mgr._observe = _obs23
+mgr.ensure_stream = lambda u: None
+mgr.drive_event = lambda key: None
+mgr.remote = _remote23
+def _no_open23(u, o):
+    raise RuntimeError('open_event should not run on resume')
+mgr.open_event = _no_open23
+mgr.journal.change(lambda dd: dd.update(enabled=True, events={}, history=[{
+    'session_key': 'u23:R23', 'broadcast_id': 'b23', 'title': 'same', 'username': 'u23',
+    'nickname': 'u23', 'outcome': 'live_ended', 'ended_at': time.time() - 400}]))
+mgr.tick()
+_ev23 = (mgr.journal.read().get('events') or {}).get('u23:R23') or {}
+_h23 = mgr.journal.read().get('history') or []
+check('N23: جلسة أُرشفت ويوتيوب ما زال live تُستأنف على نفس الحدث ولا تُترك بلا ناشر',
+      _ev23.get('broadcast_id') == 'b23' and _ev23.get('bound') is True
+      and _ev23.get('youtube_status') == 'live'
+      and not any(h.get('session_key') == 'u23:R23' for h in _h23)
+      and any('resume same YouTube event' in x for x in _logs23),
+      'ev=%s hist=%s logs=%s' % ({k: _ev23.get(k) for k in ('broadcast_id', 'bound', 'youtube_status', 'phase')},
+                                 [(h.get('session_key'), h.get('broadcast_id')) for h in _h23], _logs23[-4:]))
+mgr.accounts, mgr._observe, mgr.ensure_stream, mgr.drive_event, mgr.remote, mgr.open_event = _pre23
+mgr.log = _orig_log23
+mgr.journal.change(lambda dd: dd.update(
+    events={k: v for k, v in (dd.get('events') or {}).items() if k != 'u23:R23'},
+    history=[h for h in (dd.get('history') or []) if h.get('session_key') != 'u23:R23']))
+
 check('M: لا ffmpeg/قارئ متسرب بعد كل الجلسات', not stray, 'stray=%s' % stray[:1])
 srv.shutdown()
 print()
