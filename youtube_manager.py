@@ -1133,8 +1133,12 @@ class ManagedYouTube:
             entry=next((h for h in d['history'] if h.get('session_key')==key),None)
             if entry is not None:
                 if not self._republish_allowed(key,entry):
-                    return bool(self._resume_archived_event(user,obs,entry))
-                self.journal.change(lambda dd:dd.update(history=[h for h in dd['history'] if h.get('session_key')!=key]))
+                    if self._resume_archived_event(user,obs,entry):
+                        return True
+                    self.journal.change(lambda dd:dd.update(history=[h for h in dd['history'] if h.get('session_key')!=key]))
+                    self.log(user,'[RELAY] @%s archived YouTube event not resumable; opening a new event'%user)
+                else:
+                    self.journal.change(lambda dd:dd.update(history=[h for h in dd['history'] if h.get('session_key')!=key]))
             try:
                 self.ensure_stream(user)
                 ok=bool(self.open_event(user,obs))
@@ -1248,9 +1252,13 @@ class ManagedYouTube:
                     if self._resume_archived_event(user,obs,entry):
                         active+=1
                         continue
-                    self._skip_note(user,'هذه الجلسة نُشرت سابقًا وبثّها السابق ما زال قائمًا؛ لا نكررها');continue
-                self.journal.change(lambda dd:dd.update(history=[h for h in dd['history'] if h.get('session_key')!=key]))
-                self.log(user,'بثّ سابق لنفس الجلسة انتهى؛ نعيد نشر الجلسة الحالية على يوتيوب')
+                    # Resume failed (API error, missing marker). Do not leave TikTok LIVE
+                    # with no publisher: drop the history lock and open a new event.
+                    self.journal.change(lambda dd:dd.update(history=[h for h in dd['history'] if h.get('session_key')!=key]))
+                    self.log(user,'[RELAY] @%s archived YouTube event not resumable; opening a new event'%user)
+                else:
+                    self.journal.change(lambda dd:dd.update(history=[h for h in dd['history'] if h.get('session_key')!=key]))
+                    self.log(user,'بثّ سابق لنفس الجلسة انتهى؛ نعيد نشر الجلسة الحالية على يوتيوب')
             # Fast confirmation: one extra fresh read in this same cycle (no extra interval).
             try:
                 extra=self._observe(user,force=True,bypass_throttle=True)
