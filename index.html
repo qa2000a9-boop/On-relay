@@ -144,9 +144,10 @@ async function refresh(){
           ${x.nickname?' · '+esc(x.nickname):''}</p>
         <p>LIVE منذ: ${live?esc(fmtDur(x.live_for||0)):'—'}</p>
         <p>المصدر: ${esc(x.source||'—')}</p>
-        <p>Codec: ${esc(x.codec||'—')} · ${esc(x.quality||'')}</p>
+        <p>Codec: ${esc(x.codec||'—')} · ${esc(x.quality||'')} · room ${esc(x.room_id||'—')}</p>
         <p>PID: ${x.relay_pid||'—'} · بايت: ${esc(x.bytes_received||0)} · إعادة: ${esc(x.restarts||0)}</p>
-        <p>YouTube: ${esc(x.youtube_status||'—')}${x.relay_alive?' · Relay':' '}</p>
+        <p>آخر بايت: ${x.source_age==null||x.source_age===''?'—':(Number(x.source_age).toFixed(1)+'ث')}</p>
+        <p>YouTube: ${esc(x.youtube_status||'—')} · health ${esc(x.youtube_health||'—')}${x.relay_alive?' · Relay':''}</p>
         <small>${esc(x.status||'')}${x.last_error?' · '+esc(x.last_error):''}</small>
         <p>توكن: ${x.has_token?'موجود ✓':'غير مضاف'}</p>
         <div class="row">
