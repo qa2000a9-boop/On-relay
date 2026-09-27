@@ -577,6 +577,7 @@ def _relay_snapshot(user):
         'session_title':slot.get('title') if slot else '',
         'relay_dest':slot.get('dest') if slot else '',
         'restarts':hub.restart_count(user),
+        'send_mode':snap.get('send_mode') or '',
     }
 
 def _cgroup_usage_ns():
@@ -785,7 +786,8 @@ def health_public():
                     'room_id':tsk.get('room_id') or '','source':tsk.get('source') or '',
                     'restarts':rs.get('restarts') or 0,'dest':rs.get('relay_dest') or '',
                     'last_error':tsk.get('last_error') or '','source_age':rs.get('source_age'),
-                    'output_seconds':rs.get('output_seconds') or 0})
+                    'output_seconds':rs.get('output_seconds') or 0,
+                    'send_mode':rs.get('send_mode') or ''})
     res=resource_snapshot()
     mgr=bool(youtube.manager_thread and youtube.manager_thread.is_alive())
     y_events=0; y_hist=0; y_senders=0; y_status=''; y_skip=''

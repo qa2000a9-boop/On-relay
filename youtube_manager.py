@@ -141,13 +141,28 @@ class ManagedYouTube:
            before the broadcast ends, and the next rendition must be reachable in the same tick.
         """
         mode=os.getenv('YOUTUBE_VIDEO_MODE','h264').strip().lower()
-        if mode=='h264':return [c for c in sources if any(k in str(c.get('codec','')).lower() or k in c['label'].lower() for k in ('h264','avc'))][:int(os.getenv('YOUTUBE_SOURCE_LIMIT','6'))]
-        if mode!='original':raise RuntimeError('YOUTUBE_VIDEO_MODE يجب أن يكون original أو h264')
-        supported=[c for c in sources if any(k in c['label'].lower() for k in ('h264','avc','h265','hevc'))]
-        prefer=str(os.getenv('YOUTUBE_PREFER_H264','1')).strip().lower() in ('1','on','true','yes')
-        if prefer and os.getenv('YOUTUBE_SEND_MODE','auto').strip().lower() in ('auto','copy'):
-            supported=sorted(supported,key=lambda c:0 if any(k in str(c.get('codec','')).lower() for k in ('h264','avc')) else 1)
-        return supported[:int(os.getenv('YOUTUBE_SOURCE_LIMIT','6'))]
+        limit=int(os.getenv('YOUTUBE_SOURCE_LIMIT','6'))
+        if mode=='h264':
+            out=[c for c in sources if any(k in str(c.get('codec','')).lower() or k in str(c.get('label') or '').lower() for k in ('h264','avc'))]
+        elif mode=='original':
+            supported=[c for c in sources if any(k in str(c.get('label') or '').lower() for k in ('h264','avc','h265','hevc'))]
+            prefer=str(os.getenv('YOUTUBE_PREFER_H264','1')).strip().lower() in ('1','on','true','yes')
+            if prefer and os.getenv('YOUTUBE_SEND_MODE','auto').strip().lower() in ('auto','copy'):
+                supported=sorted(supported,key=lambda c:0 if any(k in str(c.get('codec','')).lower() for k in ('h264','avc')) else 1)
+            out=supported
+        else:
+            raise RuntimeError('YOUTUBE_VIDEO_MODE يجب أن يكون original أو h264')
+        # Measured on cpu-basic: 1440p+1280p copy pegged quota ~100%; two 1280p ~73% with stable pids.
+        # Additional concurrent session skips 1440p/2160p when a lighter H.264 rendition exists.
+        try:
+            busy=hub.active_count()
+        except Exception:
+            busy=0
+        if busy>=1:
+            light=[c for c in out if not any(x in str(c.get('label') or c.get('brief') or '') for x in ('1440','2160','4k','4K'))]
+            if light:
+                out=light
+        return out[:limit]
     @staticmethod
     def _adult_account(user):
         # قيد جمهور 18+ غير مدعوم في واجهة يوتيوب الرسمية (ageGating/ytRating قراءة فقط

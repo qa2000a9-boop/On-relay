@@ -116,6 +116,10 @@ class Sender:
             d=dict(self.data)
         stamp=d.get('last_source_at')
         if stamp:d['source_age']=round(max(0.0,time.monotonic()-stamp),1)
+        try:
+            d['send_mode']=self.sticky_mode or self.mode_override or ''
+        except Exception:
+            d['send_mode']=''
         return d
     def wait_until(self,condition,stop,poll=1.0,timeout=None):
         """Block while `condition()` holds; returns as soon as it stops or a stop is requested."""
