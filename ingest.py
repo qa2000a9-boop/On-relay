@@ -29,8 +29,18 @@ def rtmp_configured():
 
 
 def max_concurrent_relays():
-    """Cap on simultaneous FFmpeg publishers. Not a guarantee of quality."""
-    return max(1, int(os.getenv('MAX_CONCURRENT_RELAYS') or os.getenv('YOUTUBE_MAX_EVENTS', '3')))
+    """Cap on simultaneous FFmpeg publishers. Not a quality guarantee.
+
+    Default 2: cpu-basic has carried 1 comfortably and 2 at high quota; 3+ is
+    not a pass. Operators may raise MAX_CONCURRENT_RELAYS; health reports the
+    value actually in force. Ceiling 8 is only a fork-bomb guard.
+    """
+    raw = os.getenv('MAX_CONCURRENT_RELAYS') or os.getenv('YOUTUBE_MAX_EVENTS') or '2'
+    try:
+        n = int(str(raw).strip())
+    except (TypeError, ValueError):
+        n = 2
+    return max(1, min(n, 8))
 
 
 def format_session_title(broadcaster, when=None):
