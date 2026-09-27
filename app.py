@@ -166,14 +166,17 @@ def set_token(user,token):
             tiktok_auth.delete(user)
         save_tokens()
 def get_token(user):
-    with lock:return _tokens.get(user) or os.getenv('TIKTOK_SESSIONID','').strip()
+    """Effective TikTok session: HF secrets beat the UI store (tiktok_auth.session_for)."""
+    sess=tiktok_auth.session_for(user)
+    return (sess.get('cookie') or sess.get('sessionid') or '') if sess else ''
 def _cookie_headers(tok):
     if not tok:return {}
     sessionid,pairs=tiktok_auth.parse_token(tok)
     if not sessionid:return {}
     return {'Cookie':'; '.join('%s=%s'%(k,v) for k,v in pairs.items())}
 def tiktok_headers(user):
-    return _cookie_headers(get_token(user) if user else '')
+    h=tiktok_auth.headers(user)
+    return {'Cookie':h['Cookie']} if h.get('Cookie') else {}
 def clean_user(raw):
     raw=raw.strip()
     if raw.startswith('https://'):
@@ -187,9 +190,8 @@ def clean_user(raw):
     return raw.lower()
 
 def get_json(url,params,user=None):
-    tok=get_token(user) if user else ''
     try:
-        r=requests.get(url,params=params,impersonate='chrome',headers={'Referer':'https://www.tiktok.com/',**_cookie_headers(tok)},timeout=20)
+        r=requests.get(url,params=params,impersonate='chrome',headers=tiktok_auth.headers(user),timeout=20)
         r.raise_for_status();return r.json()
     except Exception as e:
         status=0
@@ -199,8 +201,9 @@ def get_json(url,params,user=None):
             except (TypeError,ValueError):continue
             if 100<=cand<600:status=cand;break
         if status in (401,403):
-            _env=os.getenv('TIKTOK_SESSIONID','').strip()
-            if user and _env and _env!=tok:
+            _env=(os.getenv('TIKTOK_COOKIES') or os.getenv('TIKTOK_SESSIONID') or '').strip()
+            _used=(tiktok_auth.session_for(user) or {}).get('cookie') or ''
+            if user and _env and _env!=_used:
                 try:
                     r=requests.get(url,params=params,impersonate='chrome',headers={'Referer':'https://www.tiktok.com/',**_cookie_headers(_env)},timeout=20)
                     r.raise_for_status();return r.json()
