@@ -215,6 +215,12 @@ class Sender:
         probed=(found or {}).get('video')
         declared=str(cand.get('codec') or '')
         if self.copy_is_safe(declared,probed):return None
+        # Live measurement: Prayer @c_emad3 was labelled hd 1280p H264 then stuck on
+        # sticky fixed720 (~70% of a 2-core quota for one stream). A flaky ffprobe
+        # must not re-encode a declared H.264 rendition — copy is the quality path.
+        label=str(cand.get('label') or cand.get('brief') or '')
+        if any(k in str(declared).lower() for k in ('h264','avc')) or any(k in label.lower() for k in ('h264','avc')):
+            return None
         mode=os.getenv('YOUTUBE_CODEC_FALLBACK_MODE','fixed720').strip().lower()
         if mode not in ('fixed1080','fixed720'):mode='fixed720'
         self.sticky_mode=mode
