@@ -142,24 +142,36 @@ class ManagedYouTube:
         """
         mode=os.getenv('YOUTUBE_VIDEO_MODE','h264').strip().lower()
         limit=int(os.getenv('YOUTUBE_SOURCE_LIMIT','6'))
+        def _cod(c):
+            return (str(c.get('codec') or '')+' '+str(c.get('label') or '')+' '+str(c.get('brief') or '')).lower()
         if mode=='h264':
-            out=[c for c in sources if any(k in str(c.get('codec','')).lower() or k in str(c.get('label') or '').lower() for k in ('h264','avc'))]
+            out=[c for c in sources if any(k in _cod(c) for k in ('h264','avc'))]
         elif mode=='original':
-            supported=[c for c in sources if any(k in str(c.get('label') or '').lower() for k in ('h264','avc','h265','hevc'))]
+            supported=[c for c in sources if any(k in _cod(c) for k in ('h264','avc','h265','hevc'))] or list(sources)
             prefer=str(os.getenv('YOUTUBE_PREFER_H264','1')).strip().lower() in ('1','on','true','yes')
             if prefer and os.getenv('YOUTUBE_SEND_MODE','auto').strip().lower() in ('auto','copy'):
-                supported=sorted(supported,key=lambda c:0 if any(k in str(c.get('codec','')).lower() for k in ('h264','avc')) else 1)
+                supported=sorted(supported,key=lambda c:(
+                    0 if any(k in _cod(c) for k in ('h264','avc')) else 1,
+                    0 if str(c.get('media') or '')=='flv' else 1))
             out=supported
         else:
             raise RuntimeError('YOUTUBE_VIDEO_MODE يجب أن يكون original أو h264')
-        # Measured on cpu-basic: 1440p+1280p copy pegged quota ~100%; two 1280p ~73% with stable pids.
-        # Additional concurrent session skips 1440p/2160p when a lighter H.264 rendition exists.
+        # cpu-basic: one 1440 copy can run; 1440+1280 pegged quota. Demote 1440 only when
+        # another publisher is already live — never on the first (or only) relay refresh.
         try:
             busy=hub.active_count()
         except Exception:
             busy=0
-        if busy>=1:
-            light=[c for c in out if not any(x in str(c.get('label') or c.get('brief') or '') for x in ('1440','2160','4k','4K'))]
+        def _too_heavy(c):
+            try:w=int(c.get('width') or 0); h=int(c.get('height') or 0)
+            except (TypeError,ValueError):w=h=0
+            if w and h:
+                # 720x1440 vertical is 720-class (~1 Mbps), not a 1440p master.
+                return min(w,h)>=1440 or (w*h)>=(1600*900)
+            text=str(c.get('label') or c.get('brief') or '')
+            return any(x in text for x in ('2160','4k','4K'))
+        if busy>=2:
+            light=[c for c in out if not _too_heavy(c)]
             if light:
                 out=light
         return out[:limit]
