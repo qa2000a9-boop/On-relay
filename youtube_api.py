@@ -28,7 +28,7 @@ DEFAULT_DESCRIPTION=(
     '🎵 https://www.tiktok.com/@{username}\n'
     '\n'
     '📅 {date}\n'
-    '⏰ {time} بتوقيت العراق (بغداد)\n'
+    '⏰ {time} بتوقيت\n'
     '\n'
     '✈️ تيليجرام\n'
     'https://t.me/qa96a\n'
@@ -76,7 +76,10 @@ class Journal:
             _desc=_st.get('description') or ''
             if _desc in (OLD_DEFAULT_DESCRIPTION, '') or (
                 'بتوقيت بغداد' in _desc and 't.me/qa96a' not in _desc and 'ライブ配信' not in _desc):
-                _st['description']=DEFAULT_DESCRIPTION
+                _desc=DEFAULT_DESCRIPTION
+            _desc=_desc.replace('بتوقيت العراق (بغداد)','بتوقيت').replace('بتوقيت بغداد','بتوقيت')
+            if _st.get('description')!=_desc:
+                _st['description']=_desc
                 self.change(lambda d:None)
     @staticmethod
     def migrate6(old):
