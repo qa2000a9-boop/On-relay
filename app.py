@@ -189,38 +189,53 @@ def clean_user(raw):
     if not re.fullmatch(r'[A-Za-z0-9_.]{1,32}',raw):raise ValueError('اسم حساب غير صالح')
     return raw.lower()
 
-def get_json(url,params,user=None):
+def _tiktok_http_status(e):
+    resp=getattr(e,'response',None)
+    for cand in (getattr(resp,'status_code',None),getattr(e,'status_code',None)):
+        try:cand=int(cand)
+        except (TypeError,ValueError):continue
+        if 100<=cand<600:return cand
+    return 0
+
+def _live_has_playable_sources(j):
+    live=((j or {}).get('data') or {}).get('liveRoom') or {}
+    if live.get('status') not in (2,'2'):
+        return True
+    blocks=[live[k] for k in ('streamData','hevcStreamData') if isinstance(live.get(k),dict)]
     try:
-        r=requests.get(url,params=params,impersonate='chrome',headers=tiktok_auth.headers(user),timeout=20)
+        return bool(rank_sources({'blocks':blocks}))
+    except Exception:
+        return False
+
+def get_json(url,params,user=None):
+    """Public lives first (no session). Global TikTok cookies only if the room is age-gated."""
+    def _pull(headers):
+        r=requests.get(url,params=params,impersonate='chrome',headers=headers,timeout=20)
         r.raise_for_status();return r.json()
+    public={'Referer':'https://www.tiktok.com/'}
+    try:
+        j=_pull(public)
+        if _live_has_playable_sources(j):
+            return j
     except Exception as e:
-        status=0
-        resp=getattr(e,'response',None)
-        for cand in (getattr(resp,'status_code',None),getattr(e,'status_code',None)):
-            try:cand=int(cand)
-            except (TypeError,ValueError):continue
-            if 100<=cand<600:status=cand;break
+        status=_tiktok_http_status(e)
+        if status==404:
+            raise RuntimeError('تيك توك لا يعرف هذا الحساب (404) — تحقق من اسم المستخدم') from None
+        if status==429:
+            raise RuntimeError('تيك توك حدّ الطلبات مؤقتًا (429)؛ سيُعاد المحاولة في الدورة التالية') from None
+        if 500<=status<600:
+            raise RuntimeError('تيك توك أعاد %s؛ سيُعاد المحاولة لاحقًا'%status) from None
+        if status not in (0,401,403):
+            raise RuntimeError('تعذر الوصول إلى تيك توك (%s%s)'%(type(e).__name__,'، HTTP '+str(status) if status else '')) from None
+        j=None
+    # Age-gated / empty public payload: one global session for every account.
+    try:
+        j=_pull(tiktok_auth.headers(user))
+        return j
+    except Exception as e:
+        status=_tiktok_http_status(e)
         if status in (401,403):
-            _env=(os.getenv('TIKTOK_COOKIES') or os.getenv('TIKTOK_SESSIONID') or '').strip()
-            _used=(tiktok_auth.session_for(user) or {}).get('cookie') or ''
-            if user and _env and _env!=_used:
-                try:
-                    r=requests.get(url,params=params,impersonate='chrome',headers={'Referer':'https://www.tiktok.com/',**_cookie_headers(_env)},timeout=20)
-                    r.raise_for_status();return r.json()
-                except Exception:pass
-            if user:
-                try:
-                    r=requests.get(url,params=params,impersonate='chrome',headers={'Referer':'https://www.tiktok.com/'},timeout=20)
-                    r.raise_for_status()
-                    _j=r.json()
-                    _live=(_j.get('data') or {}).get('liveRoom') or {}
-                    if _live.get('status') in (2,'2'):
-                        _blocks=[_live[k] for k in ('streamData','hevcStreamData') if isinstance(_live.get(k),dict)]
-                        if not rank_sources({'blocks':_blocks}):pass
-                        else:return _j
-                    else:return _j
-                except Exception:pass
-            raise RuntimeError('تيك توك رفض الجلسة (%s) — توكن sessionid منتهٍ أو لا يغطي هذا الحساب؛ حدّثه من لوحة التوكن'%status) from None
+            raise RuntimeError('تيك توك رفض الجلسة (%s) — الغرفة مقيدة (18+) والتوكن العام لا يغطيها؛ حدّث TIKTOK_SESSIONID'%status) from None
         if status==404:
             raise RuntimeError('تيك توك لا يعرف هذا الحساب (404) — تحقق من اسم المستخدم') from None
         if status==429:
