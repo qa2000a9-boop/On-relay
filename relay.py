@@ -160,8 +160,16 @@ class Sender:
         mode=(self.mode_override or os.getenv('YOUTUBE_SEND_MODE','auto')).strip().lower()
         if mode not in ('auto','copy','fixed1080','fixed720'):
             raise ValueError('وضع الإرسال يجب أن يكون auto أو copy أو fixed1080 أو fixed720')
-        # A source already proven to flap stays on the constant canvas for this whole event.
-        if self.sticky_mode:return self.sticky_mode
+        # Sticky transcode is for HEVC / layout flap only. Measured 2026-09-27 on cpu-basic:
+        # two fixed720 publishers used 1.67–1.85 of 2.0 quota (peak 92.6%) with YouTube
+        # health still good — no headroom for a third. If this candidate is H264, copy.
+        if self.sticky_mode:
+            cand=self.current_candidate or {}
+            blob=(str(cand.get('codec') or '')+' '+str(cand.get('label') or '')+' '+str(cand.get('brief') or '')).lower()
+            if any(k in blob for k in ('h264','avc')):
+                self.sticky_mode=None
+            else:
+                return self.sticky_mode
         # Stream copy is only legal for H.264 in FLV. Before trusting TikTok's own codec label,
         # the caller may hand us the candidate it is about to send (see current_candidate).
         if mode in ('auto','copy') and self.current_candidate is not None:
