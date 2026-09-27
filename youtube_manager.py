@@ -444,7 +444,14 @@ class ManagedYouTube:
                     raise
                 if not r.get('id'):raise RuntimeError('استجابة إنشاء المصدر غير محسومة؛ لن نكرر الإنشاء')
                 self.streams_change(user,id=r['id'],pending=False)
-        stream=self.remote('liveStreams',self.journal.read()['streams'][user]['id'])
+        sid=self.journal.read()['streams'][user]['id']
+        dnow=self.journal.read()
+        dup=[u for u,s in (dnow.get('streams') or {}).items() if u!=user and (s or {}).get('id')==sid]
+        if dup:
+            self.log(user,'[RELAY] @%s stream id collided with %s; allocating a dedicated ingest'%(user,','.join(dup[:3])))
+            self.streams_change(user,id='',pending=False,legacy=False)
+            return self.ensure_stream(user)
+        stream=self.remote('liveStreams',sid)
         if not stream or not any(m in stream.get('snippet',{}).get('description','').splitlines() for m in markers):
             raise RuntimeError('مصدر التطبيق مفقود أو هويته تغيرت؛ لا ننشئ مفاتيح بديلة تلقائيًا')
         ingest=stream.get('cdn',{}).get('ingestionInfo',{});key=ingest.get('streamName')
@@ -1087,6 +1094,12 @@ class ManagedYouTube:
         life=((item.get('status') or {}).get('lifeCycleStatus') or '')
         if life in ('complete','revoked',''):
             return False
+        stream_id=(self.journal.read()['streams'].get(user) or {}).get('id')
+        bound_id=((item.get('contentDetails') or {}).get('boundStreamId') or '')
+        if bound_id and stream_id and bound_id!=stream_id:
+            return False
+        if bound_id and not stream_id:
+            return False
         desc=(item.get('snippet') or {}).get('description') or ''
         marker=''
         for line in desc.splitlines():
@@ -1119,6 +1132,11 @@ class ManagedYouTube:
     def _find_open_broadcast(self,user):
         """A live/testing YouTube broadcast still bound to this account's stream."""
         stream_id=(self.journal.read()['streams'].get(user) or {}).get('id')
+        # Without this user's own liveStream id, the first active broadcast on the
+        # *channel* would match (another broadcaster, or another Space on the same
+        # OAuth). That mixed two publishers onto one ingest. No id => do not resume.
+        if not stream_id:
+            return None
         try:
             items=self.api.items('liveBroadcasts',{
                 'part':'id,snippet,status,contentDetails','broadcastStatus':'active','broadcastType':'all','maxResults':50})
@@ -1131,7 +1149,7 @@ class ManagedYouTube:
             if life not in open_life:
                 continue
             bound=(i.get('contentDetails') or {}).get('boundStreamId')
-            if stream_id and bound and bound!=stream_id:
+            if bound!=stream_id:
                 continue
             return i
         return None
