@@ -108,6 +108,13 @@ class ManagedYouTube:
         try:return not entry['sender'].alive()
         except Exception:return True
     def marker(self):return 'QUSAI-AUTO-'+self.journal.read()['instance']
+    def event_marker(self):
+        """Public YouTube description line that still uniquely owns the event.
+
+        The old QUSAI-AUTO-…-EVENT-… token is not shown. Stream ingest markers
+        stay QUSAI-AUTO so existing reusable liveStreams keep matching.
+        """
+        return '🌸｜守護コード｜'+uuid.uuid4().hex+'｜🛡️'
     def send_mode_setting(self):
         """Ingestion mode chosen in the UI (persisted), else the image default.
 
@@ -474,7 +481,7 @@ class ManagedYouTube:
         try:title=title_tpl.format(**values)[:100]
         except (KeyError,ValueError,IndexError,AttributeError):
             title=('%s | %s %s'%(name,values['date'],values['time']))[:100]
-        marker=self.marker()+'-EVENT-'+uuid.uuid4().hex
+        marker=self.event_marker()
         desc=self.description_with_links(settings['description'].format(**values)[:4400],user,hashtags)+'\n\n'+marker
         ev={'username':user,'room_id':observation['room_id'],'session_key':key,'marker':marker,
             'nickname':name,'live_title':live_title,'title':title,'description':desc,
@@ -1083,10 +1090,11 @@ class ManagedYouTube:
         desc=(item.get('snippet') or {}).get('description') or ''
         marker=''
         for line in desc.splitlines():
-            if '-EVENT-' in line and line.strip():
-                marker=line.strip();break
+            s=line.strip()
+            if s and ('-EVENT-' in s or '守護コード' in s):
+                marker=s;break
         if not marker:
-            marker=self.marker()+'-EVENT-resume'
+            marker=self.event_marker()
         bound=bool((item.get('contentDetails') or {}).get('boundStreamId'))
         title=(item.get('snippet') or {}).get('title') or entry.get('title') or user
         privacy=((item.get('status') or {}).get('privacyStatus') or 'public')

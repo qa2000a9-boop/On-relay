@@ -16,8 +16,28 @@ class APIError(RuntimeError):
 # Override with YOUTUBE_TITLE_TEMPLATE, e.g. "{broadcaster} | {date} {time}".
 _ENV_TITLE=os.getenv('YOUTUBE_TITLE_TEMPLATE','').strip()
 DEFAULT_TITLE=_ENV_TITLE or '{broadcaster} | {date} {time}'
+DEFAULT_DESCRIPTION=(
+    '╭───────────────╮\n'
+    '🌸  ライブ配信中  🌸\n'
+    '🛡️ この配信は保護されています 🛡️\n'
+    '⚔️ 無断転載・複製を禁じます ⚔️\n'
+    '╰───────────────╯\n'
+    '\n'
+    '📺 {name}\n'
+    '👤 @{username}\n'
+    '🎵 https://www.tiktok.com/@{username}\n'
+    '\n'
+    '📅 {date}\n'
+    '⏰ {time} بتوقيت العراق (بغداد)\n'
+    '\n'
+    '✈️ تيليجرام\n'
+    'https://t.me/qa96a\n'
+    '\n'
+    '{hashtags}'
+)
 DEFAULT_SETTINGS={'name':'','privacy':'public','title':DEFAULT_TITLE,
-    'description':'بث {name} المباشر\n👤 المذيع: {name} — @{username}\n🔗 https://www.tiktok.com/@{username}\n\n📅 {date} — ⏰ {time} بتوقيت بغداد\n{hashtags}'}
+    'description':DEFAULT_DESCRIPTION}
+OLD_DEFAULT_DESCRIPTION=('بث {name} المباشر\n👤 المذيع: {name} — @{username}\n🔗 https://www.tiktok.com/@{username}\n\n📅 {date} — ⏰ {time} بتوقيت بغداد\n{hashtags}')
 OLD_DEFAULT_TITLE='{name} | بث مباشر | {date} — {time}'
 V8_DEFAULT_TITLE='{title}'
 LEGACY_NICK_TITLE='{nickname} | بث مباشر | {date} — {time}'
@@ -52,6 +72,12 @@ class Journal:
         if _ENV_TITLE and isinstance(_st,dict) and _st.get('title')!=_ENV_TITLE:
             _st['title']=_ENV_TITLE
             self.change(lambda d:None)
+        if isinstance(_st,dict):
+            _desc=_st.get('description') or ''
+            if _desc in (OLD_DEFAULT_DESCRIPTION, '') or (
+                'بتوقيت بغداد' in _desc and 't.me/qa96a' not in _desc and 'ライブ配信' not in _desc):
+                _st['description']=DEFAULT_DESCRIPTION
+                self.change(lambda d:None)
     @staticmethod
     def migrate6(old):
         """V6 had a single current event and a single reusable stream. V7 keeps one event
