@@ -579,9 +579,47 @@ def _relay_snapshot(user):
         'restarts':hub.restart_count(user),
     }
 
+def _cgroup_usage_ns():
+    try:
+        with open('/sys/fs/cgroup/cpu.stat') as f:
+            for line in f:
+                if line.startswith('usage_usec'):
+                    return int(line.split()[1])*1000
+    except Exception:
+        pass
+    for cand in ('/sys/fs/cgroup/cpuacct/cpuacct.usage','/sys/fs/cgroup/cpu,cpuacct/cpuacct.usage'):
+        try:
+            return int(open(cand).read().strip())
+        except Exception:
+            continue
+    return None
+
+def _cgroup_quota_cpus():
+    try:
+        parts=open('/sys/fs/cgroup/cpu.max').read().split()
+        if not parts:
+            return None
+        if parts[0]=='max':
+            return float(os.cpu_count() or 1)
+        return float(parts[0])/float(parts[1])
+    except Exception:
+        pass
+    try:
+        q=int(open('/sys/fs/cgroup/cpu/cpu.cfs_quota_us').read())
+        p=int(open('/sys/fs/cgroup/cpu/cpu.cfs_period_us').read())
+        if q>0 and p>0:
+            return q/p
+    except Exception:
+        pass
+    return None
+
+_cpu_lock=threading.Lock()
+_cpu_sample={'t':None,'ns':None}
+
 def resource_snapshot():
-    """Best-effort host stats. Not a cgroup quota meter."""
-    out={'load1':None,'cpus':os.cpu_count() or 1,'mem_total_mb':None,'mem_avail_mb':None}
+    """Host loadavg (shared machine) plus this Space cgroup quota (cpu-basic = 2)."""
+    out={'load1':None,'cpus':os.cpu_count() or 1,'mem_total_mb':None,'mem_avail_mb':None,
+         'quota_cpus':None,'cpu_cores_used':None,'cpu_pct_of_quota':None}
     try:
         out['load1']=float(open('/proc/loadavg').read().split()[0])
     except Exception:
@@ -595,6 +633,20 @@ def resource_snapshot():
         out['mem_avail_mb']=info.get('MemAvailable', info.get('MemFree',0))//1024
     except Exception:
         pass
+    out['quota_cpus']=_cgroup_quota_cpus()
+    ns=_cgroup_usage_ns()
+    now=time.monotonic()
+    with _cpu_lock:
+        prev=_cpu_sample
+        if prev['t'] is not None and prev['ns'] is not None and ns is not None and now-prev['t']>=0.4:
+            cores=(ns-prev['ns'])/1e9/(now-prev['t'])
+            if cores<0: cores=0.0
+            out['cpu_cores_used']=round(cores,4)
+            q=out['quota_cpus']
+            if q and q>0:
+                out['cpu_pct_of_quota']=round(min(999.0, max(0.0, 100.0*cores/q)),2)
+        _cpu_sample['t']=now
+        _cpu_sample['ns']=ns
     return out
 
 def _check_account(user):
@@ -758,6 +810,8 @@ def health_public():
             'max_concurrent_relays':max_concurrent_relays(),
             'load1':res.get('load1'),'cpus':res.get('cpus'),
             'mem_total_mb':res.get('mem_total_mb'),'mem_avail_mb':res.get('mem_avail_mb'),
+            'quota_cpus':res.get('quota_cpus'),'cpu_cores_used':res.get('cpu_cores_used'),
+            'cpu_pct_of_quota':res.get('cpu_pct_of_quota'),
             'last_monitor_cycle':_last_monitor_cycle,'last_error':last_error,
             'last_error_user':last_error_user,
             'version':APP_VERSION,'rtmp_configured':rtmp_configured(),
@@ -844,7 +898,7 @@ def state():
                 'monitor_running':_monitor_alive.is_set(),
                 'active_relays':hub.active_count(),'last_monitor_cycle':_last_monitor_cycle,
                 'max_concurrent_relays':max_concurrent_relays(),
-                **{k:resource_snapshot().get(k) for k in ('load1','cpus','mem_total_mb','mem_avail_mb')},
+                **{k:resource_snapshot().get(k) for k in ('load1','cpus','mem_total_mb','mem_avail_mb','quota_cpus','cpu_cores_used','cpu_pct_of_quota')},
                 'last_error':last_error,'rtmp_configured':rtmp_configured(),
                 'oauth_configured':youtube.api.configured(),
                 'metadata_automation':_oauth_automation_on(),

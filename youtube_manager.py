@@ -45,7 +45,7 @@ class ManagedYouTube:
         # إيقاع إعادة المحاولة عندما تكون تيك توك «مباشرة» بلا مرشّحات (لحظات انتقال جولات PK):
         # كان الحدث ينتظر دورة المشغّل كاملة (30ث) مع كاش رصد قديم، فبدا «معلّقًا على يوتيوب».
         self.source_retry=max(5,int(os.getenv('YOUTUBE_SOURCE_RETRY',str(min(15,self.scan)))))
-        self.max_events=max(1,int(os.getenv('YOUTUBE_MAX_EVENTS','3')))
+        self.max_events=max(1,int(os.getenv('YOUTUBE_MAX_EVENTS') or max_concurrent_relays()))
         self.last_logged=None;self.status_text='متوقف'
         # Written in _select_source / _skip_note; declared here so a fresh manager never has to
         # rely on getattr() defaults (and so the reason survives the first skip).
