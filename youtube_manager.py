@@ -720,7 +720,28 @@ class ManagedYouTube:
         n=0
         for key, entry in list(self.senders.items()):
             th=entry.get('thread'); snd=entry.get('sender')
-            if th and th.is_alive():
+            try:
+                ff=bool(snd and snd.alive())
+            except Exception:
+                ff=False
+            if th and th.is_alive() and ff:
+                entry.pop('idle_since', None)
+                continue
+            if th and th.is_alive() and not ff:
+                ev=self.journal.read()['events'].get(key) or {}
+                if not ev or ev.get('closing'):
+                    continue
+                since=float(entry.get('idle_since') or 0)
+                if not since:
+                    entry['idle_since']=time.monotonic()
+                    continue
+                if time.monotonic()-since<20:
+                    continue
+                self.log(ev.get('username') or key,
+                         '[RELAY] @%s sender thread without FFmpeg; recycle'%ev.get('username'))
+                if not self.stop_sender(key):
+                    continue
+                self.start_sender(key); n+=1
                 continue
             try:
                 if snd and snd.alive():
