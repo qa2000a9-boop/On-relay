@@ -1129,6 +1129,17 @@ class ManagedYouTube:
         self.log(user,'[RELAY] @%s resume same YouTube event after sender loss'%user)
         return True
 
+    def _event_owns_ingest(self,key,ev,remote):
+        """False (and archive locally) when this journal event is bound to another account's stream."""
+        stream_id=(self.journal.read()['streams'].get(ev.get('username')) or {}).get('id')
+        bound=((remote or {}).get('contentDetails') or {}).get('boundStreamId')
+        if not stream_id or not bound or bound==stream_id:
+            return True
+        self.log(ev.get('username') or 'system',
+                 '[RELAY] @%s event bound to another ingest; drop local copy, leave remote'%ev.get('username'))
+        self.archive_event(key,'wrong_stream')
+        return False
+
     def _find_open_broadcast(self,user):
         """A live/testing YouTube broadcast still bound to this account's stream."""
         stream_id=(self.journal.read()['streams'].get(user) or {}).get('id')
@@ -1484,6 +1495,8 @@ class ManagedYouTube:
             ev=self.journal.read()['events'].get(key)
             if not ev or not ev.get('bound'):
                 return
+            if not self._event_owns_ingest(key,ev,remote):
+                return
             # FIX C: successful bind after transient TLS failure should clear the stuck note
             if self.is_fault_note(ev.get('note')):
                 self._clear_stale_error_note(key)
@@ -1506,6 +1519,8 @@ class ManagedYouTube:
                 self.event_update(key,closing=True);self.finish_event(key);return
             if not ev.get('resume_trusted') and ev['marker'] not in remote.get('snippet',{}).get('description','').splitlines():
                 raise RuntimeError('تغيرت علامة الحدث؛ توقف آمن دون تعديل أحداث أخرى')
+            if not self._event_owns_ingest(key,ev,remote):
+                return
             life=remote.get('status',{}).get('lifeCycleStatus');self.event_update(key,youtube_status=life)
             ev=self.journal.read()['events'].get(key)
             # FIX C: successful remote fetch means transport recovered -> clear stuck error
