@@ -794,9 +794,17 @@ def health_public():
         last_error, last_error_user=_pick_last_error(tasks)
         users=list(tasks.items())
     active=hub.active_count()
+    yt_health={}
+    try:
+        for ev in (youtube.snapshot().get('events') or []):
+            if ev.get('username'):
+                yt_health[ev['username']]=ev
+    except Exception:
+        yt_health={}
     per=[]
     for u,tsk in users:
         rs=_relay_snapshot(u)
+        ye=yt_health.get(u) or {}
         per.append({'username':u,'status':tsk.get('state') or '',
                     'last_data_time':rs.get('last_data_time'),
                     'bytes_received':rs.get('bytes_received') or 0,
@@ -805,7 +813,10 @@ def health_public():
                     'restarts':rs.get('restarts') or 0,'dest':rs.get('relay_dest') or '',
                     'last_error':tsk.get('last_error') or '','source_age':rs.get('source_age'),
                     'output_seconds':rs.get('output_seconds') or 0,
-                    'send_mode':rs.get('send_mode') or ''})
+                    'send_mode':rs.get('send_mode') or '',
+                    'youtube_health':str(ye.get('youtube_health') or ''),
+                    'youtube_issues':str(ye.get('youtube_issues') or '')[:120],
+                    'youtube_status':str(ye.get('youtube_status') or '')})
     res=resource_snapshot()
     mgr=bool(youtube.manager_thread and youtube.manager_thread.is_alive())
     y_events=0; y_hist=0; y_senders=0; y_status=''; y_skip=''
@@ -828,6 +839,7 @@ def health_public():
     return {'application':'running','monitor':'running' if _monitor_alive.is_set() else 'stopped',
             'accounts':n,'enabled':enabled,'active_relays':active,
             'max_concurrent_relays':max_concurrent_relays(),
+            'source_stall_timeout':SOURCE_STALL_TIMEOUT,
             'load1':res.get('load1'),'cpus':res.get('cpus'),
             'mem_total_mb':res.get('mem_total_mb'),'mem_avail_mb':res.get('mem_avail_mb'),
             'quota_cpus':res.get('quota_cpus'),'cpu_cores_used':res.get('cpu_cores_used'),
@@ -891,11 +903,19 @@ def youtube_stop():
 @app.get('/api/state')
 def state():
     with lock:
+        yt_health={}
+        try:
+            for ev in (youtube.snapshot().get('events') or []):
+                if ev.get('username'):
+                    yt_health[ev['username']]=ev
+        except Exception:
+            yt_health={}
         task_list=[]
         for u,t in tasks.items():
             live_since=t.get('live_since')
             live_for=int(time.time()-live_since) if live_since else 0
             rs=_relay_snapshot(u)
+            ye=yt_health.get(u) or {}
             task_list.append({'username':u,'enabled':t.get('enabled'),'status':t.get('status') or '',
                 'state':t.get('state') or 'OFFLINE','quality':t.get('quality') or '',
                 'source':t.get('source') or '','codec':t.get('codec') or '',
@@ -905,7 +925,10 @@ def state():
                 'relay_pid':rs.get('relay_pid'),'bytes_received':rs.get('bytes_received') or 0,
                 'last_data_time':rs.get('last_data_time'),'relay_alive':rs.get('relay_alive'),
                 'session_title':rs.get('session_title') or '','restarts':rs.get('restarts') or 0,
-                'youtube_status':'relay' if rs.get('relay_alive') else (t.get('state') or '')})
+                'source_age':rs.get('source_age'),
+                'youtube_health':str(ye.get('youtube_health') or ''),
+                'youtube_issues':str(ye.get('youtube_issues') or '')[:120],
+                'youtube_status':str(ye.get('youtube_status') or ('relay' if rs.get('relay_alive') else (t.get('state') or '')))})
         tiktok_state=tiktok_auth.describe([t['username'] for t in task_list])
         active=0
         try:active=sum(1 for e in youtube.senders.values() if e.get('thread') and e['thread'].is_alive())
