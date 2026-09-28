@@ -379,7 +379,7 @@ class ManagedYouTube:
         with self.operations:
             d=self.journal.read()
             clean={k:str(values.get(k,'')).strip() for k in ('name','privacy','title','description','send_mode')}
-            if clean['send_mode'] and clean['send_mode'] not in ('auto','copy','fixed1080','fixed720'):
+            if clean['send_mode'] and clean['send_mode'] not in ('auto','copy','light','fixed1080','fixed720'):
                 raise ValueError('وضع الإرسال يجب أن يكون auto أو copy أو fixed1080 أو fixed720')
             if clean['privacy'] not in ('public','unlisted','private'):raise ValueError('خصوصية غير صالحة')
             if 'send_mode' in values:
@@ -792,6 +792,12 @@ class ManagedYouTube:
         # حين تبدأ الحافة بقبولنا فعلًا يُمسح العقاب وأثره — لا يُتركان حتى أول انقطاع لاحق
         sender.on_stable=lambda u=ev['username']: self.mark_stream_stable(u)
         sender.mode_override=self.send_mode_setting() or None
+        if ev.get('force_light'):
+            cap=max(0,int(os.getenv('YOUTUBE_LIGHT_MAX','1')))
+            if cap>0 and self._light_count()<cap:
+                sender.sticky_mode='light'
+            else:
+                self.log(ev['username'],'[RELAY] سقف الترميز الخفيف ممتلئ عند الإقلاع؛ نُبقي copy')
         thread=threading.Thread(target=self.sender_loop,
             args=(key,ev['username'],ev['room_id'],destination,stop,sender),daemon=True)
         self.senders[key]={'thread':thread,'stop':stop,'sender':sender}
@@ -1765,7 +1771,7 @@ class ManagedYouTube:
                 pass
         return n
 
-    def _maybe_light(self, user, sender, why):
+    def _maybe_light(self, user, sender, why, key=None):
         cap=max(0,int(os.getenv('YOUTUBE_LIGHT_MAX','1')))
         if cap<=0:
             return False
@@ -1773,13 +1779,15 @@ class ManagedYouTube:
             self.log(user,'[RELAY] ترميز خفيف عند السقف (%d)؛ نُبقي copy'%cap)
             return False
         sender.sticky_mode='light'
+        if key:
+            self.event_update(key, force_light=True)
         self.log(user,'[RELAY] copy لم يحقق ingest مستقر (%s) — ترميز خفيف ultrafast 1800k GOP 2ث'%why)
         return True
     def _ingest_copy_watchdog(self,key,user,ev):
         """Restart copy onto the same broadcast when YouTube ingest is dead but TikTok still flows.
 
-        FFmpeg alive is not proof of ingest. noData/bad + fresh source_age → new copy sender,
-        same broadcast_id. Never switches to transcode.
+        FFmpeg alive is not proof of ingest. noData/bad + fresh source_age → restart copy;
+        after ≥2 copy restarts escalate to light (capped). same broadcast_id.
         """
         health=(ev.get('youtube_health') or '')
         if health in ('good','ok'):
@@ -1816,7 +1824,7 @@ class ManagedYouTube:
         retries=int(ev.get('copy_retries') or 0)+1
         self.event_update(key, copy_retries=retries)
         if retries>=2 and snd:
-            if self._maybe_light(user, snd, 'noData/bad ×%d'%retries):
+            if self._maybe_light(user, snd, 'noData/bad ×%d'%retries, key=key):
                 self.stop_sender(key)
                 return
         self.log(user,'[WATCHDOG] يوتيوب ingest=%s والمصدر يتدفق (age=%s ث)؛ إعادة copy على نفس الحدث %s'%(health,age,ev.get('broadcast_id') or ''))
@@ -1855,7 +1863,7 @@ class ManagedYouTube:
         if hard:
             entry=self.senders.get(key) or {}
             snd=entry.get('sender')
-            if snd and self._maybe_light(user, snd, text[:80]):
+            if snd and self._maybe_light(user, snd, text[:80], key=key):
                 self.stop_sender(key)
     def run_manager(self):
         checked=False

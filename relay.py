@@ -173,6 +173,9 @@ class Sender:
         # two fixed720 publishers used 1.67–1.85 of 2.0 quota (peak 92.6%) with YouTube
         # health still good — no headroom for a third. If this candidate is H264, copy.
         if self.sticky_mode:
+            # light = ingest/GOP fallback; keep it even on proven H264 (copy already failed).
+            if self.sticky_mode=='light':
+                return 'light'
             cand=self.current_candidate or {}
             blob=(str(cand.get('codec') or '')+' '+str(cand.get('label') or '')+' '+str(cand.get('brief') or '')).lower()
             if any(k in blob for k in ('h264','avc')):
