@@ -572,7 +572,9 @@ class ManagedYouTube:
         # يسمح بلوغ الحدث مرة أخرى كل دورة رفض متكررة (الرفض حصل لأن المفتاح في history).
         if self._403_blocked(key,user):
             return False
-        if key in d['events'] or any(h['session_key']==key for h in d['history']):return False
+        if key in d['events'] or any(h.get('session_key')==key for h in d['history']):
+            self._skip_note(user,'نفس الجلسة في السجل/الأحداث؛ ننتظر استئناف أو تحرير القفل')
+            return False
         dt=datetime.now(ZoneInfo('Asia/Baghdad'));settings=d['settings']
         nickname=str(observation.get('nickname') or '').strip()
         live_title=str(observation.get('live_title') or '').strip()
@@ -789,7 +791,16 @@ class ManagedYouTube:
             self.log(ev['username'],'[RELAY] @%s waiting: at MAX_CONCURRENT_RELAYS=%s'%(ev['username'], max_concurrent_relays() or 'open'))
             return
         if hub.busy(ev['username']):
-            return
+            slot=hub.snapshot(ev['username']) or {}
+            snd=slot.get('sender')
+            try:
+                ff=bool(snd and snd.alive())
+            except Exception:
+                ff=False
+            if ff:
+                return
+            hub.release(ev['username'])
+            self.log(ev['username'],'[RELAY] أُخلي مقعد مشرف بلا FFmpeg حتى يبدأ copy')
         if (not public) and time.monotonic()-float(self._spawn_at.get(ev['username']) or 0)<8:
             return
         # لا نلمس entry هنا: بعد موت خيط الإرسال تُبقي tick() القيد الميت في self.senders،
@@ -1383,6 +1394,7 @@ class ManagedYouTube:
             if any(e.get('username')==user for e in d['events'].values()):
                 return False
             if self.max_events>0 and len(d['events'])>=self.max_events:
+                self._skip_note(user,'سقف أحداث يوتيوب ممتلئ (%d)'%self.max_events)
                 return False
             key=user+':'+str(obs['room_id'])
             entry=next((h for h in d['history'] if h.get('session_key')==key),None)
@@ -1474,6 +1486,17 @@ class ManagedYouTube:
         if not d['enabled']:
             self.set_status('تعطيل الأتمتة وإنهاء الأحداث الجارية' if d['events'] else 'الأتمتة معطلة')
             return
+        # Drop shells that never got a YouTube id — they occupy the cap with no FFmpeg
+        # (measured On: events=1 senders=0 while 4 TikTok LIVE).
+        now_ts=time.time()
+        for key,ev in list(d['events'].items()):
+            if ev.get('broadcast_id') or ev.get('closing'):
+                continue
+            if now_ts-float(ev.get('created_at') or 0)>=90:
+                self.log(ev.get('username') or key,'[RELAY] حدث بلا broadcast_id >90ث؛ نُنهيه لفتح مقعد copy')
+                try:self.finish_event(key)
+                except Exception as e:self.archive_event(key,'stale_planned')
+        d=self.journal.read()
         # 2) Discover new live sessions, one event per account, up to the concurrency cap.
         cap=self.max_events;active=len(d['events']);capped=False
         for user in accounts:

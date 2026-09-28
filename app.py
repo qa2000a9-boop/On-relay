@@ -735,7 +735,9 @@ def _check_account(user):
             log(user,'[MONITOR] @%s session/room changed; source will be refreshed'%user)
     _set_state(user,'LIVE','LIVE',**extra)
     _maybe_start_direct(user, obs)
-    if _oauth_automation_on() and not hub.busy(user) and (obs.get('sources') or []):
+    # Do not require hub.busy()==False: an idle supervisor without FFmpeg used to
+    # block nudge forever while /health showed LIVE and rel=0 (On 4 LIVE, 0 senders).
+    if _oauth_automation_on() and (obs.get('sources') or []):
         try:
             youtube.nudge_live(user, obs)
         except Exception:
@@ -829,11 +831,13 @@ def health_public():
                     'youtube_status':str(ye.get('youtube_status') or '')})
     res=resource_snapshot()
     mgr=bool(youtube.manager_thread and youtube.manager_thread.is_alive())
-    y_events=0; y_hist=0; y_senders=0; y_status=''; y_skip=''
+    y_events=0; y_hist=0; y_senders=0; y_status=''; y_skip=''; y_evu=''
     try:
         jd=youtube.journal.read()
         y_events=len(jd.get('events') or {})
         y_hist=len(jd.get('history') or [])
+        y_evu=','.join('%s:%s:%s'%(e.get('username') or '?', e.get('phase') or '', e.get('youtube_status') or '')
+                       for e in (jd.get('events') or {}).values())[:240]
         y_status=str(getattr(youtube,'status_text','') or '')[:160]
         y_senders=sum(1 for e in (youtube.senders or {}).values() if e.get('thread') and e['thread'].is_alive())
         skip=getattr(youtube,'_skip_last',None) or {}
@@ -861,6 +865,7 @@ def health_public():
             'youtube_manager':'running' if mgr else 'stopped',
             'youtube_status':y_status,'youtube_events':y_events,'youtube_history':y_hist,
             'youtube_senders':y_senders,'youtube_skip':y_skip,
+            'youtube_event_users':y_evu,
             'broadcasters':per}
     _health_cache['t']=time.monotonic(); _health_cache['v']=payload
     return payload
