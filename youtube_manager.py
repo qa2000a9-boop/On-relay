@@ -55,7 +55,7 @@ class ManagedYouTube:
         # حتى لو كانت روابطه الموقّعة ما زالت صالحة لساعات. YOUTUBE_OBS_HOLD_SECONDS يضبط
         # السقف، و0 يطفئ الاحتفاظ.
         self.hold_seconds=max(0.0,float(os.getenv('YOUTUBE_OBS_HOLD_SECONDS','900')))
-        self._held={};self._last_force_at={};self.hammer={};self.retry_at={};self._offline_logged=set();self._gate_note_at={};self.auth_pause={};self.starve={};self._hold_notes={};self.last_seen_status={};self._blocked403={};self._skip_probe_once={};self._skip_hold=set();self._loop_miss={}
+        self._held={};self._last_force_at={};self.hammer={};self.retry_at={};self._offline_logged=set();self._gate_note_at={};self.auth_pause={};self.starve={};self._hold_notes={};self.last_seen_status={};self._blocked403={};self._skip_probe_once={};self._skip_hold=set();self._loop_miss={};self._ingest_bad_since={}
         # هل تقبل دالة الرصد المحقونة force=؟ (app.py يفعّلها؛ الاختبارات قد لا تفعل)
         try:self._observe_force='force' in inspect.signature(self.observe).parameters
         except (TypeError,ValueError):self._observe_force=False
@@ -260,20 +260,66 @@ class ManagedYouTube:
         if self.is_fault_note(ev.get('note')):
             self.event_update(key, note='')
 
+    def _403_is_hard(self,reason):
+        s=(reason or '').lower()
+        return any(k in s for k in (
+            'livestreamingnotenabled','insufficientlivepermissions','livepermissionblocked',
+            'youtubesignuprequired','accessnotconfigured','autherror','invalid_grant','forbidden'))
+
+    def _403_info(self,key):
+        info=self._blocked403.get(key)
+        if info is None:
+            return None
+        if isinstance(info,(int,float)):
+            return {'t':float(info),'reason':'','hard':True}
+        return info
+
+    def _403_blocked(self,key,user):
+        info=self._403_info(key)
+        if not info:
+            return False
+        hard=bool(info.get('hard'))
+        limit=float(os.getenv('YOUTUBE_403_BLOCK_SECONDS') or (600 if hard else 90))
+        left=int(limit-(time.monotonic()-float(info.get('t') or 0)))
+        if left>0:
+            why=(info.get('reason') or '?')
+            self._skip_note(user,'يوتيوب رفض إنشاء حدث لهذه الجلسة (403/%s)؛ ننتظر %d ث قبل المحاولة من جديد'%(why,left))
+            return True
+        self._blocked403.pop(key,None)
+        return False
+
+    def _release_soft_403(self,except_user=None):
+        """A finished sibling event may free a YouTube concurrent slot — retry copy, do not transcode."""
+        drop=[]
+        for k,info in list(self._blocked403.items()):
+            meta=info if isinstance(info,dict) else {'hard':True}
+            if meta.get('hard'):
+                continue
+            u=k.split(':',1)[0]
+            if except_user and u==except_user:
+                continue
+            drop.append(k)
+        for k in drop:
+            self._blocked403.pop(k,None)
+            self.log(k.split(':',1)[0],'[MONITOR] أُخلي قفل 403 المؤقت بعد تحرّر مقعد يوتيوب؛ سيُعاد فتح copy')
+
     def _youtube_rejected(self,user,room_id,reason):
-        """N16/N16b: رفض يوتيوب 403 (صلاحية/سقف) عند إنشاء الحدث أو تحديثه.
-        ليست خطأً عابرًا: حدث planned بلا مفتاح يعني مقعدًا محروقًا من السقف وحالة
-        مربكة على اللوحة، وإعادة المحاولة كل دورة مسح تكرر الرفض بلا نهاية. نكتب
-        ملاحظة صادقة، نُنهي كل أحداث المستخدم غير المغلقة، ونقفل مفتاح الجلسة داخل
-        نافذة زمنية — يُعاد الاكتشاف تلقائيًا بعد معالجة الصلاحية أو انقضاء النافذة."""
+        """N16/N16b: رفض يوتيوب 403 عند إنشاء الحدث أو تحديثه.
+
+        صلاحية/حساب = قفل طويل. سقف متزامن أو خطأ عابر = قفل قصير يُفرَّغ عندما ينتهي
+        حدث شقيق حتى يُفتح copy للمذيع المنتظر دون ترميز.
+        """
         _keys=[k for k,ev in self.journal.read()['events'].items() if ev.get('username')==user and not ev.get('closing')]
         for _k in _keys:
             self.event_note(_k,'يوتيوب رفض إنشاء/تحديث الحدث (%s): تحقّق من صلاحية البث المباشر وسقف الأحداث في حسابك' % reason)
             try:self.finish_event(_k)
             except Exception:self.archive_event(_k,'local_cancelled_'+str(reason))
         _rid=str(room_id or '')
-        if _rid:self._blocked403[user+':'+_rid]=time.monotonic()
-        self.log(user,'[MONITOR] يوتيوب رفض إنشاء الحدث (403/%s)؛ أُغلق حدثه ويُمنع تكرار المفتاح %d ث — يُعاد الاكتشاف بعد معالجة الصلاحية'%(reason,int(float(os.getenv('YOUTUBE_403_BLOCK_SECONDS','600')))))
+        hard=self._403_is_hard(reason)
+        limit=float(os.getenv('YOUTUBE_403_BLOCK_SECONDS') or (600 if hard else 90))
+        if _rid:
+            self._blocked403[user+':'+_rid]={'t':time.monotonic(),'reason':str(reason or ''),'hard':hard}
+        self.log(user,'[MONITOR] يوتيوب رفض إنشاء الحدث (403/%s hard=%s)؛ قفل %d ث — copy سيُعاد بعد النافذة أو بعد تحرّر مقعد'%(reason,hard,int(limit)))
 
     # ---------- channel / settings ----------
     def check_channel(self,allow_switch=False,expected=None,report_only=False):
@@ -501,9 +547,7 @@ class ManagedYouTube:
         d=self.journal.read();key=user+':'+observation['room_id']
         # قفل رفض 403 يُفحص أولًا: بعد الإغلاق يبقى المفتاح في history والفحص اللاحق كان
         # يسمح بلوغ الحدث مرة أخرى كل دورة رفض متكررة (الرفض حصل لأن المفتاح في history).
-        block=self._blocked403.get(key)
-        if block and time.monotonic()-block<float(os.getenv('YOUTUBE_403_BLOCK_SECONDS','600')):
-            self._skip_note(user,'يوتيوب رفض إنشاء حدث لهذه الجلسة (403) مؤخرًا؛ ننتظر %d ث قبل المحاولة من جديد'%int(float(os.getenv('YOUTUBE_403_BLOCK_SECONDS','600'))-(time.monotonic()-block)))
+        if self._403_blocked(key,user):
             return False
         if key in d['events'] or any(h['session_key']==key for h in d['history']):return False
         dt=datetime.now(ZoneInfo('Asia/Baghdad'));settings=d['settings']
@@ -574,6 +618,7 @@ class ManagedYouTube:
     def finish_event(self,key):
         ev=self.journal.read()['events'].get(key)
         if not ev:return True
+        self._release_soft_403(except_user=ev.get('username'))
         self.event_update(key,closing=True,phase='closing')
         if not self.stop_sender(key):return False
         ev=self.journal.read()['events'].get(key)
@@ -1604,6 +1649,8 @@ class ManagedYouTube:
             # Now safe to ensure sender is running; viewer already watching
             self.start_sender(key)
             self.stream_health(key,user,ev)
+            ev=self.journal.read()['events'].get(key) or ev
+            self._ingest_copy_watchdog(key,user,ev)
             return
 
         # life is expected to be 'ready' or 'testing' for a newly bound event
@@ -1635,13 +1682,58 @@ class ManagedYouTube:
                     self.event_update(key, note='انتظار تأكيد استقبال يوتيوب قبل بدء الحدث')
                 elif not ev.get('note'):
                     self.event_note(key,'انتظار تأكيد استقبال يوتيوب قبل بدء الحدث')
+
+    def _ingest_copy_watchdog(self,key,user,ev):
+        """Restart copy onto the same broadcast when YouTube ingest is dead but TikTok still flows.
+
+        FFmpeg alive is not proof of ingest. noData/bad + fresh source_age → new copy sender,
+        same broadcast_id. Never switches to transcode.
+        """
+        health=(ev.get('youtube_health') or '')
+        if health in ('good','ok'):
+            self._ingest_bad_since.pop(key,None)
+            return
+        if health not in ('noData','bad','noStream'):
+            return
+        if time.time()-float(ev.get('created_at') or 0)<90:
+            return
+        entry=self.senders.get(key) or {}
+        snd=entry.get('sender')
+        try:
+            alive=bool(snd and snd.alive())
+        except Exception:
+            alive=False
+        if not alive:
+            self._ingest_bad_since.pop(key,None)
+            return
+        try:
+            age=(snd.snapshot() or {}).get('source_age')
+        except Exception:
+            age=None
+        if age is None or float(age)>3:
+            return
+        now=time.monotonic()
+        since=self._ingest_bad_since.get(key)
+        if since is None:
+            self._ingest_bad_since[key]=now
+            return
+        wait=float(os.getenv('YOUTUBE_NODATA_RESTART_SECONDS','90'))
+        if now-since<wait:
+            return
+        self._ingest_bad_since[key]=now
+        self.log(user,'[WATCHDOG] يوتيوب ingest=%s والمصدر يتدفق (age=%s ث)؛ إعادة copy على نفس الحدث %s'%(health,age,ev.get('broadcast_id') or ''))
+        self.stop_sender(key)
+
     def stream_health(self,key,user,ev):
         """Read YouTube's own verdict on the inbound stream. The Live Streaming API reports
         exactly why viewers buffer (videoIngestionStarved), why the picture can be rejected
         (videoResolutionUnsupported / videoCodec) and why playback stalls (gopSizeLong /
         openGop). Surfacing it replaces guesswork with ground truth. Polled on a slower
         cadence than the life-cycle check so it stays inside the quota budget."""
-        interval=max(60,int(os.getenv('YOUTUBE_HEALTH_INTERVAL','180')))
+        prev_h=(ev.get('youtube_health') or '')
+        slow=max(60,int(os.getenv('YOUTUBE_HEALTH_INTERVAL','180')))
+        fast=max(30,int(os.getenv('YOUTUBE_HEALTH_FAST_INTERVAL','45')))
+        interval=fast if prev_h in ('','noData','bad','noStream') else slow
         if time.time()-float(ev.get('last_health') or 0)<interval:return
         stream_id=(self.journal.read()['streams'].get(user) or {}).get('id')
         if not stream_id:return

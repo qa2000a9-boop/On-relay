@@ -120,6 +120,15 @@ class Sender:
             d['send_mode']=self.sticky_mode or self.mode_override or ''
         except Exception:
             d['send_mode']=''
+        # Hide leftover TLS/EOF from a previous handshake while this FFmpeg is actually sending.
+        try:
+            alive=self.alive()
+        except Exception:
+            alive=False
+        if alive and float(d.get('output_seconds') or 0)>=15 and float(d.get('source_age') or 99)<3:
+            d['ffmpeg_errors']=[]
+            d['ffmpeg_diagnostics']=[]
+            d['source_gap']=0
         return d
     def wait_until(self,condition,stop,poll=1.0,timeout=None):
         """Block while `condition()` holds; returns as soon as it stops or a stop is requested."""
