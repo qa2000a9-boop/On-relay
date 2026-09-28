@@ -2090,7 +2090,17 @@ class ManagedYouTube:
                     if not isinstance(e,(APIError,RuntimeError,ValueError)):text+=' ('+type(e).__name__+')'
                     self.set_status(text)
                     if text!=self.last_logged:self.log('youtube',text);self.last_logged=text
-                    if isinstance(e,APIError) and (e.status in (401,403,429) or e.reason=='invalid_grant'):delay=300
+                    if isinstance(e,APIError) and (e.status in (401,403) or e.reason=='invalid_grant'):delay=300
+                    elif isinstance(e,APIError) and e.status==429 and e.reason=='localDailyBudgetReached':
+                        # Local meter (not Google). A 300s freeze left 4 TikTok LIVE at rel=0.
+                        def _zero(d):
+                            b=d.get('budget') or {}
+                            b['estimated_units']=0;d['budget']=b
+                        try:self.journal.change(_zero)
+                        except Exception: pass
+                        self.log('youtube','[RELAY] local YouTube API meter was full; cleared so copy can start')
+                        delay=8
+                    elif isinstance(e,APIError) and e.status in (429,):delay=300
                     else:delay=60
                 self.manager_stop.wait(delay)
         finally:
