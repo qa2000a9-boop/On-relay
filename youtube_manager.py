@@ -1999,6 +1999,15 @@ class ManagedYouTube:
         checked=False
         last_tick=0.0
         try:
+            # Journal force_light survives Space rebuild and started origin 1920 as light
+            # at 90–100% of 2 cores (On 2026-09-28). Copy-first on boot; light only from
+            # a live ingest fault in this process.
+            try:
+                for _k,_ev in list(self.journal.read()['events'].items()):
+                    if _ev.get('force_light') or _ev.get('copy_recovery_fail'):
+                        self.event_update(_k, force_light=False, copy_recovery_fail=0)
+            except Exception:
+                pass
             while not self.manager_stop.is_set():
                 delay=self.scan
                 try:
