@@ -567,6 +567,9 @@ class ManagedYouTube:
 
     # ---------- events ----------
     def open_event(self,user,observation):
+        with self.operations:
+            return self._open_event_body(user,observation)
+    def _open_event_body(self,user,observation):
         d=self.journal.read();key=user+':'+observation['room_id']
         # قفل رفض 403 يُفحص أولًا: بعد الإغلاق يبقى المفتاح في history والفحص اللاحق كان
         # يسمح بلوغ الحدث مرة أخرى كل دورة رفض متكررة (الرفض حصل لأن المفتاح في history).
@@ -602,9 +605,15 @@ class ManagedYouTube:
         if not ev['broadcast_id']:
             if ev['create_pending']:
                 found=self.reconcile('liveBroadcasts',ev['marker'])
-                if not found:raise RuntimeError('إنشاء حدث سابق غير محسوم؛ لا نكرر POST لمنع التراكم. يلزم مراجعة إذا استمر')
-                self.event_update(key,broadcast_id=found['id'],create_pending=False,phase='created')
-            else:
+                if found:
+                    self.event_update(key,broadcast_id=found['id'],create_pending=False,phase='created')
+                elif time.time()-float(ev.get('created_at') or 0)>=20:
+                    self.log(ev.get('username') or key,'[RELAY] create_pending بلا نتيجة >20ث؛ نعيد محاولة الإنشاء')
+                    self.event_update(key,create_pending=False,phase='planned')
+                else:
+                    raise RuntimeError('إنشاء حدث سابق غير محسوم؛ لا نكرر POST لمنع التراكم. يلزم مراجعة إذا استمر')
+            ev=self.journal.read()['events'][key]
+            if not ev.get('broadcast_id'):
                 self.event_update(key,create_pending=True,phase='creating')
                 body={'snippet':{'title':ev['title'],'description':ev['description'],
                     'scheduledStartTime':(datetime.now(timezone.utc)+timedelta(seconds=30)).isoformat()},
@@ -649,11 +658,7 @@ class ManagedYouTube:
         ev=self.journal.read()['events'].get(key)
         if not ev:return True
         if not ev['broadcast_id']:
-            if ev['create_pending']:
-                found=self.reconcile('liveBroadcasts',ev['marker'])
-                if not found:raise RuntimeError('حدث غير محسوم عند الإنهاء؛ لا ننشئ أو نحذف بالتخمين')
-                self.event_update(key,broadcast_id=found['id'],create_pending=False)
-            else:self.archive_event(key,'cancelled_before_create');return True
+            self.archive_event(key,'cancelled_before_create');return True
         ev=self.journal.read()['events'][key]
         remote=self.remote('liveBroadcasts',ev['broadcast_id'])
         if not remote:self.archive_event(key,'missing');return True
@@ -1492,10 +1497,11 @@ class ManagedYouTube:
         for key,ev in list(d['events'].items()):
             if ev.get('broadcast_id') or ev.get('closing'):
                 continue
-            if now_ts-float(ev.get('created_at') or 0)>=90:
-                self.log(ev.get('username') or key,'[RELAY] حدث بلا broadcast_id >90ث؛ نُنهيه لفتح مقعد copy')
-                try:self.finish_event(key)
-                except Exception as e:self.archive_event(key,'stale_planned')
+            if now_ts-float(ev.get('created_at') or 0)>=25:
+                self.log(ev.get('username') or key,'[RELAY] حدث بلا broadcast_id >25ث؛ أرشفة مباشرة لفتح مقعد copy')
+                try:self.archive_event(key,'stale_planned')
+                except Exception:
+                    pass
         d=self.journal.read()
         # 2) Discover new live sessions, one event per account, up to the concurrency cap.
         cap=self.max_events;active=len(d['events']);capped=False
@@ -1651,6 +1657,10 @@ class ManagedYouTube:
                     self._youtube_rejected(user, ev.get('room_id'), getattr(e,'reason',''))
                     return
                 self._event_error(key,e)
+                evf=self.journal.read()['events'].get(key) or {}
+                if evf and not evf.get('broadcast_id') and time.time()-float(evf.get('created_at') or 0)>=25:
+                    try:self.archive_event(key,'stale_planned')
+                    except Exception: pass
                 return
             ev=self.journal.read()['events'].get(key)
             if not ev or ev.get('closing'):return
@@ -1671,6 +1681,11 @@ class ManagedYouTube:
         if obs['status']=='offline':
             ev=self.journal.read()['events'].get(key)
             if not ev:return
+            # Manager TikTok often looks offline from the datacenter while /health is LIVE.
+            # Do not tear down an unbound shell on that lie — it burned the only seat (planned, rel=0).
+            if not ev.get('bound') and not ev.get('was_live'):
+                self.event_note(key,'رصد المشغّل غير مباشر؛ نُبقي الحدث ونعيد الربط (المراقب قد يكون LIVE)')
+                return
             count=int(ev.get('offline_count') or 0)+1;since=ev.get('offline_since') or time.time()
             self.event_update(key,offline_count=count,offline_since=since)
             gone=time.time()-float(since)
@@ -2055,13 +2070,16 @@ class ManagedYouTube:
                 delay=self.scan
                 try:
                     now=time.monotonic()
-                    with self.operations:
-                        if not checked:self.check_channel();checked=True
-                        if now-last_tick>=self.scan:
-                            self.tick()
-                            last_tick=now
-                        else:
-                            self.restart_dead_senders()
+                    if not checked:
+                        with self.operations:
+                            self.check_channel();checked=True
+                    # Do not hold operations across tick()/observe: nudge_live from the
+                    # monitor must open the other LIVE accounts while one event is binding.
+                    if now-last_tick>=self.scan:
+                        self.tick()
+                        last_tick=now
+                    else:
+                        self.restart_dead_senders()
                     d=self.journal.read()
                     if not d['enabled'] and not d['events']:self.set_status('الأتمتة معطلة؛ لا إرسال ولا إنشاء أحداث')
                     dead=any(not (e.get('thread') and e['thread'].is_alive()) for e in list(self.senders.values()))

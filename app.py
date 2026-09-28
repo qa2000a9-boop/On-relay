@@ -836,18 +836,16 @@ def health_public():
         jd=youtube.journal.read()
         y_events=len(jd.get('events') or {})
         y_hist=len(jd.get('history') or [])
-        y_evu=','.join('%s:%s:%s'%(e.get('username') or '?', e.get('phase') or '', e.get('youtube_status') or '')
-                       for e in (jd.get('events') or {}).values())[:240]
+        y_evu=','.join('%s:%s:%s:id=%s:pend=%s:%s'%(
+                e.get('username') or '?', e.get('phase') or '', e.get('youtube_status') or '',
+                '1' if e.get('broadcast_id') else '0', '1' if e.get('create_pending') else '0',
+                str(e.get('note') or '')[:40])
+                       for e in (jd.get('events') or {}).values())[:320]
         y_status=str(getattr(youtube,'status_text','') or '')[:160]
         y_senders=sum(1 for e in (youtube.senders or {}).values() if e.get('thread') and e['thread'].is_alive())
         skip=getattr(youtube,'_skip_last',None) or {}
         if skip:
-            y_skip='; '.join('%s: %s'%(u,str(t)[:80]) for u,t in list(skip.items())[-3:])[:200]
-        try:
-            acc=list(youtube.accounts() or [])
-            y_skip=(y_skip+(' | accounts='+','.join(acc)[:80])).strip(' |')
-        except Exception:
-            pass
+            y_skip='; '.join('%s: %s'%(u,str(txt)[:80]) for u,txt in list(skip.items())[-4:])[:240]
     except Exception:
         pass
     payload={'application':'running','monitor':'running' if _monitor_alive.is_set() else 'stopped',
