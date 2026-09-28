@@ -55,7 +55,7 @@ class ManagedYouTube:
         # حتى لو كانت روابطه الموقّعة ما زالت صالحة لساعات. YOUTUBE_OBS_HOLD_SECONDS يضبط
         # السقف، و0 يطفئ الاحتفاظ.
         self.hold_seconds=max(0.0,float(os.getenv('YOUTUBE_OBS_HOLD_SECONDS','900')))
-        self._held={};self._last_force_at={};self.hammer={};self.retry_at={};self._offline_logged=set();self._gate_note_at={};self.auth_pause={};self.starve={};self._hold_notes={};self.last_seen_status={};self._blocked403={};self._skip_probe_once={};self._skip_hold=set();self._loop_miss={};self._ingest_bad_since={};self._good_copy={};self._spawn_at={};self._recover_copy=set()
+        self._held={};self._last_force_at={};self.hammer={};self.retry_at={};self._offline_logged=set();self._gate_note_at={};self.auth_pause={};self.starve={};self._hold_notes={};self.last_seen_status={};self._blocked403={};self._skip_probe_once={};self._skip_hold=set();self._loop_miss={};self._ingest_bad_since={};self._good_copy={};self._spawn_at={};self._recover_copy=set();self._last_out={}
         # هل تقبل دالة الرصد المحقونة force=؟ (app.py يفعّلها؛ الاختبارات قد لا تفعل)
         try:self._observe_force='force' in inspect.signature(self.observe).parameters
         except (TypeError,ValueError):self._observe_force=False
@@ -1757,6 +1757,7 @@ class ManagedYouTube:
             self.stream_health(key,user,ev)
             ev=self.journal.read()['events'].get(key) or ev
             self._ingest_copy_watchdog(key,user,ev)
+            self._output_freeze_watchdog(key,user,ev)
             return
 
         # life is expected to be 'ready' or 'testing' for a newly bound event
@@ -1877,6 +1878,31 @@ class ManagedYouTube:
             self.event_update(key, force_light=True)
         self.log(user,'[RELAY] copy لم يحقق ingest مستقر (%s) — ترميز خفيف ultrafast 1800k GOP 2ث'%why)
         return True
+
+    def _output_freeze_watchdog(self, key, user, ev):
+        """YouTube health=good is not a moving picture. Frozen out_time = frozen frame.
+
+        Measured: mrjooj_7 copy out=123s for ~60s, source_age 61s, youtube_health=good.
+        """
+        entry=self.senders.get(key) or {}
+        snd=entry.get('sender')
+        try:
+            snap=snd.snapshot() if snd else {}
+            out=float((snap or {}).get('output_seconds') or 0)
+            alive=bool(snd and snd.alive())
+        except Exception:
+            return
+        now=time.monotonic()
+        prev=self._last_out.get(key)
+        if out>=1.0 and prev and out<=prev[0]+0.15:
+            if alive and now-prev[1]>=12.0 and self._yt_public(ev):
+                self.log(user,'[WATCHDOG] out_time مجمّد %.0fs (%.1fث) والصحة يوتيوب=%s — إعادة copy نفس الحدث'%(now-prev[1], out, ev.get('youtube_health') or ''))
+                self._last_out.pop(key, None)
+                self.stop_sender(key)
+                return
+            return
+        self._last_out[key]=(out, now)
+
     def _ingest_copy_watchdog(self,key,user,ev):
         """Restart copy onto the same broadcast when YouTube ingest is dead but TikTok still flows.
 

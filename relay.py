@@ -658,7 +658,8 @@ class Sender:
             sess['stall_reason'] = ''
             sess['force_stop'] = False
             sess['timeouts'] = 0
-            sess['last'] = time.monotonic()
+            # Do NOT refresh sess['last'] here: HTTP open is not a video byte.
+            # Resetting last turned a 12s source stall into 8×reattach of a frozen picture.
             sess['reattaches'] = int(sess.get('reattaches') or 0) + 1
             self.current_candidate = cand
             self.set(source=cand.get('label') or cand.get('brief') or '', stalled=False)
@@ -870,7 +871,15 @@ class Sender:
                 # حيًا ويوتيوب يبقى على آخر ثانية — وهذا هو التعليق الذي شكا منه المستخدم.
                 # في HLS يستحيل القياس إلا على FFmpeg (هو من يفتح القائمة)، فنقبل تقدّمه.
                 _fresh = (sess['ff_last'] if response is None else sess['last'])
+                freeze_limit = max(float(stall_limit or 12.0), 12.0)
+                # Frozen picture: out_time stopped. Splicing TikTok into the same FFmpeg
+                # does not create IDRs and leaves YouTube on the last frame (measured
+                # mrjooj_7: out=123s for 60s, health still good, source_age 20→61).
+                if progress['seconds'] >= 1.0 and now - progress['last'] > freeze_limit:
+                    raise SourceStalled('تجمّد خرج FFmpeg منذ %.0f ث — نعيد copy على نفس حدث يوتيوب' % (now - progress['last']))
                 if stall_limit and not sess.get('swapping') and now - _fresh > stall_limit:
+                    if progress['seconds'] >= 1.0 and now - progress['last'] > stall_limit:
+                        raise SourceStalled('المصدر صامت وخرج FFmpeg متوقف منذ %.0f ث' % (now - progress['last']))
                     attached=None
                     for _try in range(3):
                         attached = self._try_reattach(user, p, bridge, sess, stop, refresh,
