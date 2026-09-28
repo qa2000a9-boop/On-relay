@@ -55,7 +55,7 @@ class ManagedYouTube:
         # حتى لو كانت روابطه الموقّعة ما زالت صالحة لساعات. YOUTUBE_OBS_HOLD_SECONDS يضبط
         # السقف، و0 يطفئ الاحتفاظ.
         self.hold_seconds=max(0.0,float(os.getenv('YOUTUBE_OBS_HOLD_SECONDS','900')))
-        self._held={};self._last_force_at={};self.hammer={};self.retry_at={};self._offline_logged=set();self._gate_note_at={};self.auth_pause={};self.starve={};self._hold_notes={};self.last_seen_status={};self._blocked403={};self._skip_probe_once={};self._skip_hold=set();self._loop_miss={};self._ingest_bad_since={};self._good_copy={};self._spawn_at={}
+        self._held={};self._last_force_at={};self.hammer={};self.retry_at={};self._offline_logged=set();self._gate_note_at={};self.auth_pause={};self.starve={};self._hold_notes={};self.last_seen_status={};self._blocked403={};self._skip_probe_once={};self._skip_hold=set();self._loop_miss={};self._ingest_bad_since={};self._good_copy={};self._spawn_at={};self._recover_copy=set()
         # هل تقبل دالة الرصد المحقونة force=؟ (app.py يفعّلها؛ الاختبارات قد لا تفعل)
         try:self._observe_force='force' in inspect.signature(self.observe).parameters
         except (TypeError,ValueError):self._observe_force=False
@@ -172,8 +172,11 @@ class ManagedYouTube:
             if w and h:
                 # 720x1440 vertical is 720-class (~1 Mbps), not a 1440p master.
                 return min(w,h)>=1440 or (w*h)>=(1600*900)
-            text=str(c.get('label') or c.get('brief') or '')
-            return any(x in text for x in ('2160','4k','4K'))
+            text=str(c.get('label') or c.get('brief') or c.get('quality_name') or '').lower()
+            # Missing width/height: "origin 1920p" must not rank as a 720 copy target.
+            if 'origin' in text or '1920' in text or '2160' in text or '4k' in text:
+                return True
+            return False
         if busy>=2:
             light=[c for c in out if not _too_heavy(c)]
             if light:
@@ -947,6 +950,7 @@ class ManagedYouTube:
                     except RelayStartError as e:
                         self.log(user,'[RELAY] @%s start failed; trying fallback (%s)'%(user,self.safe_error(e)[:90]))
                         if candidate is not None:self.mark_unstable(user,candidate,'start failed')
+                        self._copy_recovery_miss(key,user,'start failed')
                         continue
                     except SourceStalled as e:
                         # Signed URLs in the hold cache are stale once bytes stop. Drop the
@@ -966,6 +970,7 @@ class ManagedYouTube:
                         stalled=True
                         self._skip_probe_once[user]=True
                         self.retry[user]=self.retry_min
+                        self._copy_recovery_miss(key,user,'stalled out=0')
                         break
                     except FormatChanged:
                         # Source resolution/layout changed (PK round started or ended, app
@@ -1022,6 +1027,7 @@ class ManagedYouTube:
                 cand=getattr(snd,'current_candidate',None) if snd else None
                 if cand and cand.get('url'):
                     self._good_copy[user]=dict(cand)
+                    self._recover_copy.discard(user)
                     break
         except Exception:
             pass
@@ -1222,6 +1228,23 @@ class ManagedYouTube:
                 preferred.insert(0, _alt)
                 self.log(user, '[WATCHDOG] @%s FLV starved; trying fallback %s'%(user,str(_alt.get('media') or 'alt').upper()))
         ordered=preferred+demoted
+        if user in getattr(self,'_recover_copy',set()):
+            def _shortside(c):
+                try:return min(int(c.get('width') or 0), int(c.get('height') or 0))
+                except (TypeError, ValueError):return 0
+            def _720(c):
+                s=_shortside(c)
+                if 700<=s<=900:return True
+                lab=str(c.get('label') or c.get('brief') or c.get('quality_name') or '').lower()
+                if 'origin' in lab or '1920' in lab:return False
+                return 'hd' in lab and 'h264' in lab
+            ranked=[c for c in ordered if _720(c)]
+            rest=[c for c in ordered if c not in ranked]
+            if ranked:
+                ordered=ranked+rest
+                self.log(user,'[SOURCE] @%s COPY_RECOVERY: %d مرشح فئة 720 قبل origin'%(user,len(ranked)))
+            else:
+                self.log(user,'[SOURCE] @%s COPY_RECOVERY بلا فئة 720 — نُبقي الترتيب ونُمهل out=0 12ث'%user)
         self.log(user,'[SOURCE] @%s selecting source (%d candidates)'%(user,len(ordered)))
         if self._skip_probe_once.pop(user, False):
             # After a stall, HTTP probe of every rendition took ~15s of relays=0 (measured).
@@ -1768,6 +1791,21 @@ class ManagedYouTube:
 
 
 
+
+    def _copy_recovery_miss(self, key, user, why):
+        if user not in getattr(self,'_recover_copy',set()):
+            return
+        ev=self.journal.read()['events'].get(key) or {}
+        n=int(ev.get('copy_recovery_fail') or 0)+1
+        self.event_update(key, copy_recovery_fail=n)
+        self.log(user,'[RELAY] COPY_RECOVERY miss ×%d (%s)'%(n, why))
+        if n>=2:
+            self._recover_copy.discard(user)
+            entry=self.senders.get(key) or {}
+            snd=entry.get('sender')
+            if snd and self._maybe_light(user, snd, 'copy recovery out=0 ×%d'%n, key=key):
+                self.log(user,'[RELAY] نعود light على نفس الحدث بعد فشل copy recovery')
+
     def _maybe_copy_recovery(self, key, user, ev, snd):
         """Hysteresis: light → copy only after H264 + YT health good for recovery window.
 
@@ -1792,11 +1830,21 @@ class ManagedYouTube:
         need=float(os.getenv('YOUTUBE_COPY_RECOVERY_SECONDS','45'))
         if now-snd.copy_ok_since<need:
             return False
+        fails=int(ev.get('copy_recovery_fail') or 0)
+        if fails>=2:
+            self.log(user,'[RELAY] COPY_RECOVERY فشل مرتين هذه الجلسة؛ نُبقي light (لا oscillation)')
+            return False
         snd.sticky_mode=None
         snd.relay_state='COPY_RECOVERY'
         snd.transcode_reason=''
-        self.event_update(key, force_light=False)
-        self.log(user,'[RELAY] H264 مستقر %.0fs وyoutube_health=%s — عودة copy على نفس الحدث'%(need,health))
+        self._held.pop(user, None)
+        self._skip_hold.add(user)
+        getattr(self,'_recover_copy',None)
+        if not hasattr(self,'_recover_copy'):
+            self._recover_copy=set()
+        self._recover_copy.add(user)
+        self.event_update(key, force_light=False, copy_recovery=True)
+        self.log(user,'[RELAY] H264 مستقر %.0fs وyoutube_health=%s — عودة copy (فئة 720، مصدر منعش) على نفس الحدث'%(need,health))
         self.stop_sender(key)
         return True
 

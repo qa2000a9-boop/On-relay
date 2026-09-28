@@ -853,9 +853,18 @@ class Sender:
             # ---- الحارس: لا تعتمد على poll() ولا على رمز الخروج ----
             stall_limit = self._stall_seconds()
             progress_limit = max(30.0, float(os.getenv('YOUTUBE_PROGRESS_STALL_SECONDS', '60')))
+            # Measured COPY_RECOVERY: origin 1920 copy after light 720 left pid alive,
+            # source bytes flowing, out_time=0 for the full 60s progress window.
+            # Zero output while the source is fresh is a failed start, not a mid-stream freeze.
+            start_limit = max(5.0, float(os.getenv('YOUTUBE_OUTPUT_START_SECONDS', '12')))
+            started_at = time.monotonic()
             next_report = 0.0
             while not stop.is_set():
                 now = time.monotonic()
+                if progress['seconds'] < 1.0 and now - started_at > start_limit:
+                    src_fresh = (now - (sess['ff_last'] if response is None else sess['last'])) < max(stall_limit or 12.0, 12.0)
+                    if src_fresh or response is None:
+                        raise SourceStalled('FFmpeg لم يُخرج إطارًا منذ %.0f ث والمصدر يتدفق (out=0)' % (now - started_at))
                 # الدليل على أن المصدر لم يصمت هو بايتات تيك توك نفسها. تقدّم FFmpeg وحده لا
                 # يكفي: في وضع النسخ يفرّغ المخزن الداخلي لدقائق بعد صمت المصدر، فيبدو البث
                 # حيًا ويوتيوب يبقى على آخر ثانية — وهذا هو التعليق الذي شكا منه المستخدم.
