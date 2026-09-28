@@ -35,12 +35,15 @@ def max_concurrent_relays():
     not a pass. Operators may raise MAX_CONCURRENT_RELAYS; health reports the
     value actually in force. Ceiling 8 is only a fork-bomb guard.
     """
-    raw = os.getenv('MAX_CONCURRENT_RELAYS') or os.getenv('YOUTUBE_MAX_EVENTS') or '2'
+    raw = os.getenv('MAX_CONCURRENT_RELAYS')
+    if raw is None or str(raw).strip() == '':
+        raw = os.getenv('YOUTUBE_MAX_EVENTS') or '0'
     try:
         n = int(str(raw).strip())
     except (TypeError, ValueError):
-        n = 2
-    return max(1, min(n, 8))
+        n = 0
+    # 0 = every LIVE account may copy (one FFmpeg per user). No hidden ceiling.
+    return n if n > 0 else 0
 
 
 def format_session_title(broadcaster, when=None):
@@ -147,7 +150,10 @@ class RelayHub:
         with self.lock:
             n = sum(1 for u, v in self.slots.items()
                     if u != except_user and self._ffmpeg_alive(v))
-            return n >= max_concurrent_relays()
+            cap = max_concurrent_relays()
+            if cap <= 0:
+                return False
+            return n >= cap
 
     def env_key_busy(self, except_user=None):
         """A single env stream key can only accept one publisher (any owner)."""

@@ -45,7 +45,12 @@ class ManagedYouTube:
         # إيقاع إعادة المحاولة عندما تكون تيك توك «مباشرة» بلا مرشّحات (لحظات انتقال جولات PK):
         # كان الحدث ينتظر دورة المشغّل كاملة (30ث) مع كاش رصد قديم، فبدا «معلّقًا على يوتيوب».
         self.source_retry=max(5,int(os.getenv('YOUTUBE_SOURCE_RETRY',str(min(15,self.scan)))))
-        self.max_events=max(1,int(os.getenv('YOUTUBE_MAX_EVENTS') or max_concurrent_relays()))
+        try:
+            self.max_events=int(os.getenv('YOUTUBE_MAX_EVENTS') or 0)
+        except (TypeError, ValueError):
+            self.max_events=0
+        if self.max_events<=0:
+            self.max_events=int(max_concurrent_relays() or 0)
         self.last_logged=None;self.status_text='متوقف'
         # Written in _select_source / _skip_note; declared here so a fresh manager never has to
         # rely on getattr() defaults (and so the reason survives the first skip).
@@ -150,9 +155,13 @@ class ManagedYouTube:
             supported=[c for c in sources if any(k in _cod(c) for k in ('h264','avc','h265','hevc'))] or list(sources)
             prefer=str(os.getenv('YOUTUBE_PREFER_H264','1')).strip().lower() in ('1','on','true','yes')
             if prefer and os.getenv('YOUTUBE_SEND_MODE','auto').strip().lower() in ('auto','copy'):
-                supported=sorted(supported,key=lambda c:(
-                    0 if any(k in _cod(c) for k in ('h264','avc')) else 1,
-                    0 if str(c.get('media') or '')=='flv' else 1))
+                h264=[c for c in supported if any(k in _cod(c) for k in ('h264','avc'))]
+                # Measured: falling through to origin HEVC then fixed720 pegged 2-core
+                # quota at 99–101% (a3dam_111). H264 hd copy of the same room was ~few % CPU.
+                if h264:
+                    supported=sorted(h264, key=lambda c: 0 if str(c.get('media') or '')=='flv' else 1)
+                else:
+                    supported=sorted(supported, key=lambda c: 0 if str(c.get('media') or '')=='flv' else 1)
             out=supported
         else:
             raise RuntimeError('YOUTUBE_VIDEO_MODE يجب أن يكون original أو h264')
@@ -1229,7 +1238,7 @@ class ManagedYouTube:
                 return False
             if any(e.get('username')==user for e in d['events'].values()):
                 return False
-            if len(d['events'])>=self.max_events:
+            if self.max_events>0 and len(d['events'])>=self.max_events:
                 return False
             key=user+':'+str(obs['room_id'])
             entry=next((h for h in d['history'] if h.get('session_key')==key),None)
@@ -1324,7 +1333,7 @@ class ManagedYouTube:
         # 2) Discover new live sessions, one event per account, up to the concurrency cap.
         cap=self.max_events;active=len(d['events']);capped=False
         for user in accounts:
-            if active>=cap:capped=True;break
+            if cap>0 and active>=cap:capped=True;break
             if any(e['username']==user for e in d['events'].values()):continue
             # رفض الهوية (توكن منتهٍ) لا يُعالَج بوتيرة الرصد: كل دورة كانت تضرب تيك توك
             # برفض مؤكد (~10/د على خمسة حسابات) وتُغرق السجل حتى وهو مكبوت. إيقاف لكل
