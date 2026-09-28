@@ -100,6 +100,13 @@ class Sender:
         # event. Without this the flap window expires after 10 quiet minutes and the
         # sender silently drops back to copy mode, restarting the whole failure loop.
         self.sticky_mode=None
+        self.last_send_mode=''
+        self.relay_state='IDLE'
+        self.transcode_reason=''
+        self.transcode_since=None
+        self.copy_ok_since=None
+        self.yt_health=''
+        self.session_out_codec='h264'
         # Candidate handed to send_mode() so the codec rule can judge the real source.
         self.current_candidate=None
         # Journal setting wins over the environment so the mode can be changed from the UI
@@ -117,9 +124,11 @@ class Sender:
         stamp=d.get('last_source_at')
         if stamp:d['source_age']=round(max(0.0,time.monotonic()-stamp),1)
         try:
-            d['send_mode']=self.sticky_mode or self.mode_override or ''
+            d['send_mode']=self.last_send_mode or self.sticky_mode or self.mode_override or ''
         except Exception:
             d['send_mode']=''
+        d['relay_state']=getattr(self,'relay_state','') or ''
+        d['transcode_reason']=getattr(self,'transcode_reason','') or ''
         # Hide leftover TLS/EOF from a previous handshake while this FFmpeg is actually sending.
         try:
             alive=self.alive()
@@ -167,12 +176,16 @@ class Sender:
            fixed720  -> constant  720x1280 canvas, re-encodes (lighter on CPU)
         """
         mode=(self.mode_override or os.getenv('YOUTUBE_SEND_MODE','auto')).strip().lower()
-        if mode not in ('auto','copy','fixed1080','fixed720'):
-            raise ValueError('وضع الإرسال يجب أن يكون auto أو copy أو fixed1080 أو fixed720')
+        if mode not in ('auto','copy','light','fixed1080','fixed720'):
+            raise ValueError('وضع الإرسال يجب أن يكون auto أو copy أو light أو fixed1080 أو fixed720')
         # Sticky transcode is for HEVC / layout flap only. Measured 2026-09-27 on cpu-basic:
         # two fixed720 publishers used 1.67–1.85 of 2.0 quota (peak 92.6%) with YouTube
         # health still good — no headroom for a third. If this candidate is H264, copy.
         if self.sticky_mode:
+            # light stays until the manager hysteresis (H264 + YT health good for
+            # YOUTUBE_COPY_RECOVERY_SECONDS). Do not drop on the first H264 packet.
+            if self.sticky_mode=='light':
+                return 'light'
             cand=self.current_candidate or {}
             blob=(str(cand.get('codec') or '')+' '+str(cand.get('label') or '')+' '+str(cand.get('brief') or '')).lower()
             if any(k in blob for k in ('h264','avc')):
@@ -195,18 +208,17 @@ class Sender:
             now=time.monotonic()
             while flap and now-flap[0]>600:flap.popleft()
             if len(flap)>=int(os.getenv('YOUTUBE_FLAP_LIMIT','4')):
-                fb=os.getenv('YOUTUBE_FLAP_FALLBACK_MODE','').strip().lower()
-                # copy-first: resolution flap must not switch to transcode unless operator set fixed*.
-                if fb in ('fixed1080','fixed720'):
+                fb=os.getenv('YOUTUBE_FLAP_FALLBACK_MODE','light').strip().lower()
+                if fb in ('light','fixed1080','fixed720'):
                     self.sticky_mode=fb
                     mode=fb
         return mode
     def note_format_change(self):
         self.flap.append(time.monotonic())
         if len(self.flap)>=int(os.getenv('YOUTUBE_FLAP_LIMIT','4')):
-            fb=os.getenv('YOUTUBE_FLAP_FALLBACK_MODE','').strip().lower()
-            if fb in ('fixed1080','fixed720'):
-                self.log('system','تغيّرت أبعاد المصدر عدة مرات خلال 10 دقائق؛ التحول إلى كانفس ثابت (%s) بطلب المشغّل'%fb)
+            fb=os.getenv('YOUTUBE_FLAP_FALLBACK_MODE','light').strip().lower()
+            if fb in ('light','fixed1080','fixed720'):
+                self.log('system','تغيّرت أبعاد المصدر عدة مرات؛ copy لم يكفِ — ترميز خفيف (%s) بمفتاح IDR كل 2ث'%fb)
             else:
                 self.log('system','تغيّرت أبعاد المصدر عدة مرات؛ نُبقي copy ونعيد توصيل تيك توك على نفس جلسة يوتيوب')
     @staticmethod
@@ -244,12 +256,11 @@ class Sender:
         label=str(cand.get('label') or cand.get('brief') or '')
         if any(k in str(declared).lower() for k in ('h264','avc')) or any(k in label.lower() for k in ('h264','avc')):
             return None
-        mode=os.getenv('YOUTUBE_CODEC_FALLBACK_MODE','fixed720').strip().lower()
-        if mode not in ('fixed1080','fixed720'):mode='fixed720'
+        mode=os.getenv('YOUTUBE_CODEC_FALLBACK_MODE','light').strip().lower()
+        if mode not in ('light','fixed1080','fixed720'):mode='light'
         self.sticky_mode=mode
         why=('ffprobe: '+str(probed)) if probed else (('مُعلَن: '+declared) if declared else 'ترميز مجهول والفحص لم يأتِ بنتيجة')
-        self.log('system','لا يمكن نسخ المصدر كما هو ('+why+') — تحويل تلقائي إلى '+mode+
-                 '؛ هذا يمنع تجمّد الصورة عند المشاهدين عند تغيّر المقاس أو في جولات PK')
+        self.log('system','لا يمكن نسخ المصدر كما هو ('+why+') — ترميز خفيف ('+mode+') لا fixed720 الثقيل')
         return mode
     def set_probe(self,probe):
         """Injected by the manager: probe(candidate) -> {'video':..,'audio':..} or None."""
@@ -337,14 +348,34 @@ class Sender:
     def command(self,destination,candidate=None):
         # إعلان Enhanced-RTMP يُقاس على الترميز المدفوع فعلًا؛ ملفات الاختبار المحلية لا بروتوكول لها.
         mode=self.send_mode()
+        self.last_send_mode=mode
+        if mode=='copy':
+            if self.relay_state in ('IDLE','COPY_RECOVERY','REATTACH','ALTERNATE_SOURCE','SOURCE_FAULT',''):
+                self.relay_state='COPY_STABLE'
+        elif mode=='light':
+            self.relay_state='TRANSCODE_STABLE' if self.relay_state in ('TRANSCODE_FALLBACK','TRANSCODE_STABLE') else 'TRANSCODE_FALLBACK'
+            if self.transcode_since is None:
+                self.transcode_since=time.monotonic()
         network=destination.startswith(('rtmp://','rtmps://'))
         enhanced=self.enhanced_advertisement(mode,candidate) if network else []
         if mode=='copy':
             video=['-c:v','copy']
-            # Repeat SPS/PPS on every IDR so a YouTube viewer who hits loading can
-            # resync without leaving the app. Video remains copy (no re-encode).
             if not self.hevc_payload(candidate):
                 video += ['-bsf:v','dump_extra=freq=keyframe']
+        elif mode=='light':
+            # YouTube 720p30 floor ~1500 kbps + GOP 2s. ultrafast keeps cpu-basic
+            # usable; measured fixed720/veryfast/4000k filled 2 cores at 2 publishers.
+            width,height,bitrate=720,1280,(os.getenv('YOUTUBE_LIGHT_BITRATE','1800k').strip() or '1800k')
+            try:
+                bufsize=str(int(str(bitrate).rstrip('kK'))*2)+'k'
+            except (TypeError, ValueError):
+                bufsize='3600k'
+            video=['-vf',self.canvas(width,height),'-c:v','libx264','-preset','ultrafast',
+                   '-tune','zerolatency','-profile:v','main',
+                   '-b:v',bitrate,'-maxrate',bitrate,'-bufsize',bufsize,
+                   '-force_key_frames','expr:gte(t,n_forced*2)',
+                   '-g','60','-keyint_min','30','-sc_threshold','0',
+                   '-pix_fmt','yuv420p','-fps_mode','cfr']
         else:
             width,height,bitrate=(1080,1920,'6000k') if mode=='fixed1080' else (720,1280,'4000k')
             # VIDEO_BITRATE was documented in the README but never read anywhere; it now caps the
@@ -627,7 +658,8 @@ class Sender:
             sess['stall_reason'] = ''
             sess['force_stop'] = False
             sess['timeouts'] = 0
-            sess['last'] = time.monotonic()
+            # Do NOT refresh sess['last'] here: HTTP open is not a video byte.
+            # Resetting last turned a 12s source stall into 8×reattach of a frozen picture.
             sess['reattaches'] = int(sess.get('reattaches') or 0) + 1
             self.current_candidate = cand
             self.set(source=cand.get('label') or cand.get('brief') or '', stalled=False)
@@ -822,15 +854,32 @@ class Sender:
             # ---- الحارس: لا تعتمد على poll() ولا على رمز الخروج ----
             stall_limit = self._stall_seconds()
             progress_limit = max(30.0, float(os.getenv('YOUTUBE_PROGRESS_STALL_SECONDS', '60')))
+            # Measured COPY_RECOVERY: origin 1920 copy after light 720 left pid alive,
+            # source bytes flowing, out_time=0 for the full 60s progress window.
+            # Zero output while the source is fresh is a failed start, not a mid-stream freeze.
+            start_limit = max(5.0, float(os.getenv('YOUTUBE_OUTPUT_START_SECONDS', '12')))
+            started_at = time.monotonic()
             next_report = 0.0
             while not stop.is_set():
                 now = time.monotonic()
+                if progress['seconds'] < 1.0 and now - started_at > start_limit:
+                    src_fresh = (now - (sess['ff_last'] if response is None else sess['last'])) < max(stall_limit or 12.0, 12.0)
+                    if src_fresh or response is None:
+                        raise SourceStalled('FFmpeg لم يُخرج إطارًا منذ %.0f ث والمصدر يتدفق (out=0)' % (now - started_at))
                 # الدليل على أن المصدر لم يصمت هو بايتات تيك توك نفسها. تقدّم FFmpeg وحده لا
                 # يكفي: في وضع النسخ يفرّغ المخزن الداخلي لدقائق بعد صمت المصدر، فيبدو البث
                 # حيًا ويوتيوب يبقى على آخر ثانية — وهذا هو التعليق الذي شكا منه المستخدم.
                 # في HLS يستحيل القياس إلا على FFmpeg (هو من يفتح القائمة)، فنقبل تقدّمه.
                 _fresh = (sess['ff_last'] if response is None else sess['last'])
+                freeze_limit = max(float(stall_limit or 12.0), 12.0)
+                # Frozen picture: out_time stopped. Splicing TikTok into the same FFmpeg
+                # does not create IDRs and leaves YouTube on the last frame (measured
+                # mrjooj_7: out=123s for 60s, health still good, source_age 20→61).
+                if progress['seconds'] >= 1.0 and now - progress['last'] > freeze_limit:
+                    raise SourceStalled('تجمّد خرج FFmpeg منذ %.0f ث — نعيد copy على نفس حدث يوتيوب' % (now - progress['last']))
                 if stall_limit and not sess.get('swapping') and now - _fresh > stall_limit:
+                    if progress['seconds'] >= 1.0 and now - progress['last'] > stall_limit:
+                        raise SourceStalled('المصدر صامت وخرج FFmpeg متوقف منذ %.0f ث' % (now - progress['last']))
                     attached=None
                     for _try in range(3):
                         attached = self._try_reattach(user, p, bridge, sess, stop, refresh,

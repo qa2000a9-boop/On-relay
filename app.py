@@ -596,6 +596,8 @@ def _relay_snapshot(user):
         'relay_dest':slot.get('dest') if slot else '',
         'restarts':hub.restart_count(user),
         'send_mode':snap.get('send_mode') or '',
+        'relay_state':snap.get('relay_state') or '',
+        'transcode_reason':snap.get('transcode_reason') or '',
     }
 
 def _cgroup_usage_ns():
@@ -820,6 +822,8 @@ def health_public():
                     'last_error':tsk.get('last_error') or '','source_age':rs.get('source_age'),
                     'output_seconds':rs.get('output_seconds') or 0,
                     'send_mode':rs.get('send_mode') or '',
+                    'relay_state':rs.get('relay_state') or '',
+                    'transcode_reason':rs.get('transcode_reason') or '',
                     'youtube_health':str(ye.get('youtube_health') or ''),
                     'youtube_issues':str(ye.get('youtube_issues') or '')[:120],
                     'youtube_status':str(ye.get('youtube_status') or '')})
@@ -934,6 +938,10 @@ def state():
                 'last_data_time':rs.get('last_data_time'),'relay_alive':rs.get('relay_alive'),
                 'session_title':rs.get('session_title') or '','restarts':rs.get('restarts') or 0,
                 'source_age':rs.get('source_age'),
+                'send_mode':rs.get('send_mode') or '',
+                'relay_state':rs.get('relay_state') or '',
+                'transcode_reason':rs.get('transcode_reason') or '',
+                'output_seconds':rs.get('output_seconds') or 0,
                 'youtube_health':str(ye.get('youtube_health') or ''),
                 'youtube_issues':str(ye.get('youtube_issues') or '')[:120],
                 'youtube_status':str(ye.get('youtube_status') or ('relay' if rs.get('relay_alive') else (t.get('state') or '')))})
