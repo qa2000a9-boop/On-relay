@@ -1707,11 +1707,11 @@ class ManagedYouTube:
 
         if life in ('complete','revoked'):
             self.event_update(key,closing=True);self.finish_event(key);return
-        if life=='live':
-            if not ev['was_live']:
+        if life in ('live','liveStarting'):
+            if life=='live' and not ev['was_live']:
                 self.event_update(key,was_live=True,phase='live')
                 self.log(user,'[LIVE] يوتيوب أكد أن الحدث مباشر: '+ev['broadcast_id'])
-            # Now safe to ensure sender is running; viewer already watching
+            # liveStarting without FFmpeg = frozen/loading picture. Keep pushing copy.
             self.start_sender(key)
             self.stream_health(key,user,ev)
             ev=self.journal.read()['events'].get(key) or ev
