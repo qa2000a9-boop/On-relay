@@ -604,6 +604,8 @@ class Sender:
             except Exception as e:
                 self.log(user, '[RELAY] تعذر رصد مصدر بديل دون قطع يوتيوب (%s)' % type(e).__name__)
                 return None
+            if not cand or not cand.get('url'):
+                cand = getattr(self, 'current_candidate', None)
             if not cand or cand.get('media') == 'hls' or not cand.get('url'):
                 return None
             try:
@@ -825,10 +827,17 @@ class Sender:
                 # في HLS يستحيل القياس إلا على FFmpeg (هو من يفتح القائمة)، فنقبل تقدّمه.
                 _fresh = (sess['ff_last'] if response is None else sess['last'])
                 if stall_limit and not sess.get('swapping') and now - _fresh > stall_limit:
-                    attached = self._try_reattach(user, p, bridge, sess, stop, refresh,
-                                                  read_timeout, retries, response, pump)
+                    attached=None
+                    for _try in range(3):
+                        attached = self._try_reattach(user, p, bridge, sess, stop, refresh,
+                                                      read_timeout, retries, response, pump)
+                        if attached:
+                            response, pump = attached
+                            break
+                        if stop.is_set() or (p.poll() is not None):
+                            break
+                        time.sleep(1.0)
                     if attached:
-                        response, pump = attached
                         continue
                     # نُفيق الخيط أولًا (قد يكون محبوسًا في write على أنبوب ممتلئ)، ثم نرفع:
                     # إغلاق stdin يجعل FFmpeg يرى EOF ويتوقف بلطف بدل SIGKILL.

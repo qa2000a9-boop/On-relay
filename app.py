@@ -786,9 +786,15 @@ def _pick_last_error(tasks_map):
             return err, u
     return last_error, last_error_user
 
+_health_cache={'t':0.0,'v':None}
+
 @app.get('/health')
 @app.get('/healthz')
 def health_public():
+    now=time.monotonic()
+    cached=_health_cache.get('v')
+    if cached is not None and now-float(_health_cache.get('t') or 0)<2.0:
+        return cached
     with lock:
         n=len(tasks);enabled=sum(1 for t in tasks.values() if t.get('enabled'))
         last_error, last_error_user=_pick_last_error(tasks)
@@ -836,7 +842,7 @@ def health_public():
             pass
     except Exception:
         pass
-    return {'application':'running','monitor':'running' if _monitor_alive.is_set() else 'stopped',
+    payload={'application':'running','monitor':'running' if _monitor_alive.is_set() else 'stopped',
             'accounts':n,'enabled':enabled,'active_relays':active,
             'max_concurrent_relays':max_concurrent_relays(),
             'source_stall_timeout':SOURCE_STALL_TIMEOUT,
@@ -852,6 +858,8 @@ def health_public():
             'youtube_status':y_status,'youtube_events':y_events,'youtube_history':y_hist,
             'youtube_senders':y_senders,'youtube_skip':y_skip,
             'broadcasters':per}
+    _health_cache['t']=time.monotonic(); _health_cache['v']=payload
+    return payload
 
 @app.get('/api/health')
 def health_detail():

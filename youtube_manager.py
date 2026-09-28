@@ -55,7 +55,7 @@ class ManagedYouTube:
         # حتى لو كانت روابطه الموقّعة ما زالت صالحة لساعات. YOUTUBE_OBS_HOLD_SECONDS يضبط
         # السقف، و0 يطفئ الاحتفاظ.
         self.hold_seconds=max(0.0,float(os.getenv('YOUTUBE_OBS_HOLD_SECONDS','900')))
-        self._held={};self._last_force_at={};self.hammer={};self.retry_at={};self._offline_logged=set();self._gate_note_at={};self.auth_pause={};self.starve={};self._hold_notes={};self.last_seen_status={};self._blocked403={};self._skip_probe_once={};self._skip_hold=set();self._loop_miss={};self._ingest_bad_since={}
+        self._held={};self._last_force_at={};self.hammer={};self.retry_at={};self._offline_logged=set();self._gate_note_at={};self.auth_pause={};self.starve={};self._hold_notes={};self.last_seen_status={};self._blocked403={};self._skip_probe_once={};self._skip_hold=set();self._loop_miss={};self._ingest_bad_since={};self._good_copy={};self._spawn_at={}
         # هل تقبل دالة الرصد المحقونة force=؟ (app.py يفعّلها؛ الاختبارات قد لا تفعل)
         try:self._observe_force='force' in inspect.signature(self.observe).parameters
         except (TypeError,ValueError):self._observe_force=False
@@ -178,6 +178,19 @@ class ManagedYouTube:
             light=[c for c in out if not _too_heavy(c)]
             if light:
                 out=light
+        def _short(c):
+            try:
+                return min(int(c.get('width') or 0), int(c.get('height') or 0))
+            except (TypeError, ValueError):
+                return 0
+        # copy-first: never chase a 640/320 PK blip when a 720-class H264 FLV exists.
+        hi=[c for c in out if _short(c)>=700]
+        if hi:
+            out=hi+ [c for c in out if c not in hi]
+        out=sorted(out, key=lambda c: (
+            0 if str(c.get('media') or '')=='flv' else 1,
+            -_short(c),
+        ))
         return out[:limit]
     @staticmethod
     def _adult_account(user):
@@ -753,6 +766,8 @@ class ManagedYouTube:
             return
         if hub.busy(ev['username']):
             return
+        if time.monotonic()-float(self._spawn_at.get(ev['username']) or 0)<8:
+            return
         # لا نلمس entry هنا: بعد موت خيط الإرسال تُبقي tick() القيد الميت في self.senders،
         # و`entry['candidate']=None` على قيد ميت كان يرمي TypeError عند كل دورة مشغّل
         # (هذا تحديدًا ما جمّد حدث viggoo313 على phase=bound مع output_seconds=0)،
@@ -770,6 +785,7 @@ class ManagedYouTube:
             self.senders.pop(key,None)
             self.log(ev['username'],'[RELAY] @%s skipped duplicate session'%ev['username'])
             return
+        self._spawn_at[ev['username']]=time.monotonic()
         self.log(ev['username'], '[RESTART] جلسة إرسال جديدة للحساب (خيط إشراف أُقلع من الصفر)')
         thread.start()
     def restart_dead_senders(self):
@@ -965,6 +981,15 @@ class ManagedYouTube:
                 cleared += 1
         if self.hammer.pop(user, None) is not None:
             cleared += 1
+        try:
+            for e in (self.senders or {}).values():
+                snd=e.get('sender')
+                cand=getattr(snd,'current_candidate',None) if snd else None
+                if cand and cand.get('url'):
+                    self._good_copy[user]=dict(cand)
+                    break
+        except Exception:
+            pass
         if cleared:
             self.retry[user] = self.retry_min
             self.log(user, '[WATCHDOG] الاستقبال يقبل التدفق؛ مُسح تأجيل العقاب وأثره من اللوحة (النوافذ: %d)' % cleared)
@@ -1118,10 +1143,25 @@ class ManagedYouTube:
             return None
         if (obs or {}).get('status')!='live':
             return None
+        good=getattr(self,'_good_copy',{}).get(user) or {}
+        try:
+            gh=min(int(good.get('width') or 0), int(good.get('height') or 0))
+        except (TypeError, ValueError):
+            gh=0
+        fallback=None
         for c in self._select_source(user, obs) or []:
-            if c.get('media')!='hls' and c.get('url'):
-                return c
-        return None
+            if c.get('media')=='hls' or not c.get('url'):
+                continue
+            try:
+                sh=min(int(c.get('width') or 0), int(c.get('height') or 0))
+            except (TypeError, ValueError):
+                sh=0
+            if gh>=700 and sh and sh<500:
+                if fallback is None:
+                    fallback=c
+                continue
+            return c
+        return fallback
     def _select_source(self,user,obs):
         """All relayable renditions, stable first. Never drop a working lower-quality source."""
         candidates=self.video_sources(obs.get('sources') or [])
