@@ -325,6 +325,10 @@ class ManagedYouTube:
         صلاحية/حساب = قفل طويل. سقف متزامن أو خطأ عابر = قفل قصير يُفرَّغ عندما ينتهي
         حدث شقيق حتى يُفتح copy للمذيع المنتظر دون ترميز.
         """
+        rs=(reason or '').lower()
+        if 'ratelimit' in rs or 'userrequestsexceed' in rs:
+            self._channel_rate_until=time.monotonic()+180
+            self.log(user,'[MONITOR] 403/%s — تهدئة القناة 180ث (API MANAGEMENT LIMITATION)'%reason)
         hard=self._403_is_hard(reason)
         keep=('ready','testing','live','liveStarting')
         _keys=[k for k,ev in self.journal.read()['events'].items() if ev.get('username')==user and not ev.get('closing')]
@@ -575,9 +579,23 @@ class ManagedYouTube:
         # يسمح بلوغ الحدث مرة أخرى كل دورة رفض متكررة (الرفض حصل لأن المفتاح في history).
         if self._403_blocked(key,user):
             return False
-        if key in d['events'] or any(h.get('session_key')==key for h in d['history']):
-            self._skip_note(user,'نفس الجلسة في السجل/الأحداث؛ ننتظر استئناف أو تحرير القفل')
+        if getattr(self,'_channel_rate_until',0) and time.monotonic()<self._channel_rate_until:
+            left=int(self._channel_rate_until-time.monotonic())
+            self._skip_note(user,'يوتيوب 403/rateLimit على القناة؛ انتظار %dث قبل إنشاء حدث جديد'%left)
             return False
+        if key in d['events']:
+            self._skip_note(user,'نفس الجلسة في الأحداث')
+            return False
+        hist=[h for h in d['history'] if h.get('session_key')==key]
+        if hist:
+            entry=hist[0]
+            if entry.get('broadcast_id') and not self._republish_allowed(key,entry):
+                if self._resume_archived_event(user,observation,entry):
+                    return True
+            def _drop(dd):
+                dd['history']=[h for h in dd['history'] if h.get('session_key')!=key]
+            self.journal.change(_drop)
+            d=self.journal.read()
         dt=datetime.now(ZoneInfo('Asia/Baghdad'));settings=d['settings']
         nickname=str(observation.get('nickname') or '').strip()
         live_title=str(observation.get('live_title') or '').strip()
@@ -1398,6 +1416,13 @@ class ManagedYouTube:
                 return False
             if any(e.get('username')==user for e in d['events'].values()):
                 return False
+            if any(not e.get('broadcast_id') for e in d['events'].values()):
+                self._skip_note(user,'انتظار اكتمال إنشاء حدث يوتيوب الحالي قبل فتح مقعد تالٍ')
+                return False
+            if getattr(self,'_channel_rate_until',0) and time.monotonic()<self._channel_rate_until:
+                left=int(self._channel_rate_until-time.monotonic())
+                self._skip_note(user,'يوتيوب 403/rateLimit على القناة؛ انتظار %dث'%left)
+                return False
             if self.max_events>0 and len(d['events'])>=self.max_events:
                 self._skip_note(user,'سقف أحداث يوتيوب ممتلئ (%d)'%self.max_events)
                 return False
@@ -1495,7 +1520,7 @@ class ManagedYouTube:
         # (measured On: events=1 senders=0 while 4 TikTok LIVE).
         now_ts=time.time()
         for key,ev in list(d['events'].items()):
-            if ev.get('broadcast_id') or ev.get('closing'):
+            if ev.get('broadcast_id') or ev.get('closing') or ev.get('create_pending'):
                 continue
             if now_ts-float(ev.get('created_at') or 0)>=25:
                 self.log(ev.get('username') or key,'[RELAY] حدث بلا broadcast_id >25ث؛ أرشفة مباشرة لفتح مقعد copy')
@@ -1508,6 +1533,11 @@ class ManagedYouTube:
         for user in accounts:
             if cap>0 and active>=cap:capped=True;break
             if any(e['username']==user for e in d['events'].values()):continue
+            if any(not e.get('broadcast_id') for e in d['events'].values()):
+                self._skip_note(user,'انتظار اكتمال إنشاء حدث يوتيوب الحالي قبل فتح مقعد تالٍ')
+                break
+            if getattr(self,'_channel_rate_until',0) and time.monotonic()<self._channel_rate_until:
+                break
             # رفض الهوية (توكن منتهٍ) لا يُعالَج بوتيرة الرصد: كل دورة كانت تضرب تيك توك
             # برفض مؤكد (~10/د على خمسة حسابات) وتُغرق السجل حتى وهو مكبوت. إيقاف لكل
             # حساب بمقدار YOUTUBE_AUTH_PAUSE_SECONDS، يُمسح فورًا عند أول استجابة ليست
