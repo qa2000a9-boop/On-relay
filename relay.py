@@ -195,14 +195,20 @@ class Sender:
             now=time.monotonic()
             while flap and now-flap[0]>600:flap.popleft()
             if len(flap)>=int(os.getenv('YOUTUBE_FLAP_LIMIT','4')):
-                mode=os.getenv('YOUTUBE_FLAP_FALLBACK_MODE','fixed720').strip().lower()
-                if mode not in ('fixed1080','fixed720'):mode='fixed720'
-                self.sticky_mode=mode
+                fb=os.getenv('YOUTUBE_FLAP_FALLBACK_MODE','').strip().lower()
+                # copy-first: resolution flap must not switch to transcode unless operator set fixed*.
+                if fb in ('fixed1080','fixed720'):
+                    self.sticky_mode=fb
+                    mode=fb
         return mode
     def note_format_change(self):
         self.flap.append(time.monotonic())
         if len(self.flap)>=int(os.getenv('YOUTUBE_FLAP_LIMIT','4')):
-            self.log('system','تغيّرت أبعاد المصدر عدة مرات خلال 10 دقائق؛ التحول تلقائيًا إلى كانفس ثابت (%s) لمنع تكرار الانقطاع'%os.getenv('YOUTUBE_FLAP_FALLBACK_MODE','fixed720'))
+            fb=os.getenv('YOUTUBE_FLAP_FALLBACK_MODE','').strip().lower()
+            if fb in ('fixed1080','fixed720'):
+                self.log('system','تغيّرت أبعاد المصدر عدة مرات خلال 10 دقائق؛ التحول إلى كانفس ثابت (%s) بطلب المشغّل'%fb)
+            else:
+                self.log('system','تغيّرت أبعاد المصدر عدة مرات؛ نُبقي copy ونعيد توصيل تيك توك على نفس جلسة يوتيوب')
     @staticmethod
     def copy_is_safe(declared,probed):
         """Stream copy is allowed only on positive proof of H.264, never on absence of evidence.
