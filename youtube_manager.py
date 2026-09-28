@@ -1767,6 +1767,39 @@ class ManagedYouTube:
                     self.event_note(key,'انتظار تأكيد استقبال يوتيوب قبل بدء الحدث')
 
 
+
+    def _maybe_copy_recovery(self, key, user, ev, snd):
+        """Hysteresis: light → copy only after H264 + YT health good for recovery window.
+
+        First H264 packet is not enough (oscillation). Window default 45s = one fast
+        YouTube health cycle (measured YOUTUBE_HEALTH_FAST_INTERVAL).
+        """
+        if not snd or getattr(snd,'sticky_mode',None)!='light':
+            if snd: snd.copy_ok_since=None
+            return False
+        health=(ev.get('youtube_health') or getattr(snd,'yt_health','') or '')
+        cand=snd.current_candidate or {}
+        blob=(str(cand.get('codec') or '')+' '+str(cand.get('label') or '')+' '+str(cand.get('brief') or '')).lower()
+        h264=any(k in blob for k in ('h264','avc'))
+        if health not in ('good','ok') or not h264:
+            snd.copy_ok_since=None
+            return False
+        now=time.monotonic()
+        if snd.copy_ok_since is None:
+            snd.copy_ok_since=now
+            snd.relay_state='TRANSCODE_STABLE'
+            return False
+        need=float(os.getenv('YOUTUBE_COPY_RECOVERY_SECONDS','45'))
+        if now-snd.copy_ok_since<need:
+            return False
+        snd.sticky_mode=None
+        snd.relay_state='COPY_RECOVERY'
+        snd.transcode_reason=''
+        self.event_update(key, force_light=False)
+        self.log(user,'[RELAY] H264 مستقر %.0fs وyoutube_health=%s — عودة copy على نفس الحدث'%(need,health))
+        self.stop_sender(key)
+        return True
+
     def _light_count(self, except_sender=None):
         n=0
         for e in (self.senders or {}).values():
@@ -1788,6 +1821,10 @@ class ManagedYouTube:
             self.log(user,'[RELAY] ترميز خفيف عند السقف (%d)؛ نُبقي copy'%cap)
             return False
         sender.sticky_mode='light'
+        sender.relay_state='TRANSCODE_FALLBACK'
+        sender.transcode_reason=str(why or '')[:160]
+        sender.transcode_since=time.monotonic()
+        sender.copy_ok_since=None
         if key:
             self.event_update(key, force_light=True)
         self.log(user,'[RELAY] copy لم يحقق ingest مستقر (%s) — ترميز خفيف ultrafast 1800k GOP 2ث'%why)
@@ -1801,6 +1838,11 @@ class ManagedYouTube:
         health=(ev.get('youtube_health') or '')
         if health in ('good','ok'):
             self._ingest_bad_since.pop(key,None)
+            entry=self.senders.get(key) or {}
+            snd=entry.get('sender')
+            if snd:
+                snd.yt_health=health
+                self._maybe_copy_recovery(key,user,ev,snd)
             return
         if health not in ('noData','bad','noStream'):
             return
@@ -1869,11 +1911,16 @@ class ManagedYouTube:
         # GOP too long / starved ingest → YouTube loading. bitrateLow alone is not enough
         # (measured: 3× H264 copy ~1 Mbps stayed good/ok at ~8% CPU).
         hard=any(k in (text or '') for k in ('gopSizeLong','openGop','videoIngestionStarved'))
+        entry=self.senders.get(key) or {}
+        snd=entry.get('sender')
+        if snd:
+            snd.yt_health=health.get('status','')
         if hard:
-            entry=self.senders.get(key) or {}
-            snd=entry.get('sender')
             if snd and self._maybe_light(user, snd, text[:80], key=key):
                 self.stop_sender(key)
+                return
+        if snd:
+            self._maybe_copy_recovery(key,user,self.journal.read()['events'].get(key) or ev,snd)
     def run_manager(self):
         checked=False
         last_tick=0.0

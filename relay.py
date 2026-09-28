@@ -100,6 +100,13 @@ class Sender:
         # event. Without this the flap window expires after 10 quiet minutes and the
         # sender silently drops back to copy mode, restarting the whole failure loop.
         self.sticky_mode=None
+        self.last_send_mode=''
+        self.relay_state='IDLE'
+        self.transcode_reason=''
+        self.transcode_since=None
+        self.copy_ok_since=None
+        self.yt_health=''
+        self.session_out_codec='h264'
         # Candidate handed to send_mode() so the codec rule can judge the real source.
         self.current_candidate=None
         # Journal setting wins over the environment so the mode can be changed from the UI
@@ -117,9 +124,11 @@ class Sender:
         stamp=d.get('last_source_at')
         if stamp:d['source_age']=round(max(0.0,time.monotonic()-stamp),1)
         try:
-            d['send_mode']=self.sticky_mode or self.mode_override or ''
+            d['send_mode']=self.last_send_mode or self.sticky_mode or self.mode_override or ''
         except Exception:
             d['send_mode']=''
+        d['relay_state']=getattr(self,'relay_state','') or ''
+        d['transcode_reason']=getattr(self,'transcode_reason','') or ''
         # Hide leftover TLS/EOF from a previous handshake while this FFmpeg is actually sending.
         try:
             alive=self.alive()
@@ -173,7 +182,8 @@ class Sender:
         # two fixed720 publishers used 1.67–1.85 of 2.0 quota (peak 92.6%) with YouTube
         # health still good — no headroom for a third. If this candidate is H264, copy.
         if self.sticky_mode:
-            # light = ingest/GOP fallback; keep it even on proven H264 (copy already failed).
+            # light stays until the manager hysteresis (H264 + YT health good for
+            # YOUTUBE_COPY_RECOVERY_SECONDS). Do not drop on the first H264 packet.
             if self.sticky_mode=='light':
                 return 'light'
             cand=self.current_candidate or {}
@@ -338,6 +348,14 @@ class Sender:
     def command(self,destination,candidate=None):
         # إعلان Enhanced-RTMP يُقاس على الترميز المدفوع فعلًا؛ ملفات الاختبار المحلية لا بروتوكول لها.
         mode=self.send_mode()
+        self.last_send_mode=mode
+        if mode=='copy':
+            if self.relay_state in ('IDLE','COPY_RECOVERY','REATTACH','ALTERNATE_SOURCE','SOURCE_FAULT',''):
+                self.relay_state='COPY_STABLE'
+        elif mode=='light':
+            self.relay_state='TRANSCODE_STABLE' if self.relay_state in ('TRANSCODE_FALLBACK','TRANSCODE_STABLE') else 'TRANSCODE_FALLBACK'
+            if self.transcode_since is None:
+                self.transcode_since=time.monotonic()
         network=destination.startswith(('rtmp://','rtmps://'))
         enhanced=self.enhanced_advertisement(mode,candidate) if network else []
         if mode=='copy':
