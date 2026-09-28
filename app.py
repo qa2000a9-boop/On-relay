@@ -537,7 +537,7 @@ def _maybe_start_direct(user, obs):
         return
     if hub.at_capacity(except_user=user):
         update(user, state='BACKOFF', status='بلغنا حد MAX_CONCURRENT_RELAYS')
-        log(user,'[RELAY] @%s waiting: at MAX_CONCURRENT_RELAYS=%d'%(user, max_concurrent_relays()))
+        log(user,'[RELAY] @%s waiting: at MAX_CONCURRENT_RELAYS=%s'%(user, max_concurrent_relays() or 'open'))
         return
     stop=threading.Event()
     title=format_session_title(obs.get('nickname') or user)[0]

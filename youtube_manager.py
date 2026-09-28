@@ -12,7 +12,7 @@ from flv_bridge import FormatChanged
 import inspect
 
 from youtube_api import GoogleAPI, Journal, APIError
-from ingest import hub, env_rtmp_destination, rtmp_configured, format_session_title, APP_VERSION, max_concurrent_relays
+from ingest import hub, env_rtmp_destination, rtmp_configured, format_session_title, APP_VERSION, max_concurrent_relays, youtube_max_events
 
 class ManagedYouTube:
     def __init__(self,ffmpeg,observe,log,accounts,path,headers_for=None):
@@ -45,7 +45,7 @@ class ManagedYouTube:
         # إيقاع إعادة المحاولة عندما تكون تيك توك «مباشرة» بلا مرشّحات (لحظات انتقال جولات PK):
         # كان الحدث ينتظر دورة المشغّل كاملة (30ث) مع كاش رصد قديم، فبدا «معلّقًا على يوتيوب».
         self.source_retry=max(5,int(os.getenv('YOUTUBE_SOURCE_RETRY',str(min(15,self.scan)))))
-        self.max_events=max(1,int(os.getenv('YOUTUBE_MAX_EVENTS') or max_concurrent_relays()))
+        self.max_events=youtube_max_events()
         self.last_logged=None;self.status_text='متوقف'
         # Written in _select_source / _skip_note; declared here so a fresh manager never has to
         # rely on getattr() defaults (and so the reason survives the first skip).
@@ -704,7 +704,7 @@ class ManagedYouTube:
             self.event_note(key,'مفتاح RTMPS البيئي مشغول بمذيع آخر؛ لن نخلط بثّين على نفس المفتاح')
             return
         if hub.at_capacity(except_user=ev['username']):
-            self.log(ev['username'],'[RELAY] @%s waiting: at MAX_CONCURRENT_RELAYS=%d'%(ev['username'], max_concurrent_relays()))
+            self.log(ev['username'],'[RELAY] @%s waiting: at MAX_CONCURRENT_RELAYS=%s'%(ev['username'], max_concurrent_relays() or 'open'))
             return
         if hub.busy(ev['username']):
             return
@@ -1233,7 +1233,7 @@ class ManagedYouTube:
                 return False
             if any(e.get('username')==user for e in d['events'].values()):
                 return False
-            if len(d['events'])>=self.max_events:
+            if self.max_events>0 and len(d['events'])>=self.max_events:
                 return False
             key=user+':'+str(obs['room_id'])
             entry=next((h for h in d['history'] if h.get('session_key')==key),None)
@@ -1328,7 +1328,7 @@ class ManagedYouTube:
         # 2) Discover new live sessions, one event per account, up to the concurrency cap.
         cap=self.max_events;active=len(d['events']);capped=False
         for user in accounts:
-            if active>=cap:capped=True;break
+            if cap>0 and active>=cap:capped=True;break
             if any(e['username']==user for e in d['events'].values()):continue
             # رفض الهوية (توكن منتهٍ) لا يُعالَج بوتيرة الرصد: كل دورة كانت تضرب تيك توك
             # برفض مؤكد (~10/د على خمسة حسابات) وتُغرق السجل حتى وهو مكبوت. إيقاف لكل
