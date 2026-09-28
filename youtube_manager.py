@@ -1636,6 +1636,26 @@ class ManagedYouTube:
         ev=self.journal.read()['events'].get(key)
         if not ev or ev.get('closing'):return
         user=ev['username']
+        # Bind/create YouTube BEFORE TikTok observe. Manager observe was offline while
+        # /health showed 4 LIVE → event stuck phase=planned, no broadcast_id, no FFmpeg.
+        if not ev.get('broadcast_id') or not ev.get('bound'):
+            try:
+                if user not in self.destinations:
+                    self.ensure_stream(user)
+                remote=self.ensure_broadcast(key)
+                if not remote:
+                    return
+            except Exception as e:
+                from youtube_api import APIError
+                if isinstance(e,APIError) and getattr(e,'status',0)==403:
+                    self._youtube_rejected(user, ev.get('room_id'), getattr(e,'reason',''))
+                    return
+                self._event_error(key,e)
+                return
+            ev=self.journal.read()['events'].get(key)
+            if not ev or ev.get('closing'):return
+        if ev.get('bound') and ev.get('broadcast_id'):
+            self.start_sender(key)
         attention=self.needs_attention(key)
         allow_hold=user not in self._skip_hold
         entry=self.senders.get(key)
