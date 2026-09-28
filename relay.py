@@ -853,6 +853,22 @@ class Sender:
                             pass
                     raise SourceStalled('انقطع تدفق المصدر منذ %.0f ث (FFmpeg ما زال حيًا، '
                                         'ويوتيوب يبقى على آخر ثانية وصلته)' % (now - _fresh))
+                if sess.get('format_changed') and p.poll() is None:
+                    sess['format_changed'] = False
+                    self.log(user, '[RELAY] تغيّر شكل المصدر؛ إعادة توصيل تيك توك على نفس FFmpeg — لا قطع يوتيوب')
+                    attached=None
+                    for _try in range(3):
+                        attached = self._try_reattach(user, p, bridge, sess, stop, refresh,
+                                                      read_timeout, retries, response, pump)
+                        if attached:
+                            response, pump = attached
+                            break
+                        if stop.is_set() or p.poll() is not None:
+                            break
+                        time.sleep(1.0)
+                    if attached:
+                        continue
+                    raise FormatChanged()
                 rc = p.poll()
                 if rc is not None:
                     if sess['format_changed']:
