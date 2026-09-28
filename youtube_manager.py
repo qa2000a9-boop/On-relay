@@ -925,6 +925,9 @@ class ManagedYouTube:
                     # الوجهة تُقرأ في كل دورة: لو تغيّر مفتاح الاستقبال (إعادة استخدام المصدر أو
                     # إعادة ربط للحدث) بقي هذا الخيط يطرق الباب القديم بمفتاح قديم إلى الأبد.
                     destination = self.destinations.get(user) or destination
+                    if getattr(sender,'sticky_mode',None)=='light' and self._light_count(except_sender=sender)>=max(0,int(os.getenv('YOUTUBE_LIGHT_MAX','1'))):
+                        sender.sticky_mode=None
+                        self.log(user,'[RELAY] سقف الترميز الخفيف ممتلئ؛ هذا المذيع يبقى copy')
                     try:
                         self.log(user,'[RELAY] @%s starting (%s)'%(user,self._source_brief(candidate)))
                         if sender.send(user,candidate,destination,stop, refresh=lambda: self._refresh_flv(user)):sent=True
@@ -1748,6 +1751,30 @@ class ManagedYouTube:
                 elif not ev.get('note'):
                     self.event_note(key,'انتظار تأكيد استقبال يوتيوب قبل بدء الحدث')
 
+
+    def _light_count(self, except_sender=None):
+        n=0
+        for e in (self.senders or {}).values():
+            snd=e.get('sender')
+            if not snd or snd is except_sender:
+                continue
+            try:
+                if snd.sticky_mode=='light' or snd.send_mode()=='light':
+                    n+=1
+            except Exception:
+                pass
+        return n
+
+    def _maybe_light(self, user, sender, why):
+        cap=max(0,int(os.getenv('YOUTUBE_LIGHT_MAX','1')))
+        if cap<=0:
+            return False
+        if self._light_count(except_sender=sender)>=cap:
+            self.log(user,'[RELAY] ترميز خفيف عند السقف (%d)؛ نُبقي copy'%cap)
+            return False
+        sender.sticky_mode='light'
+        self.log(user,'[RELAY] copy لم يحقق ingest مستقر (%s) — ترميز خفيف ultrafast 1800k GOP 2ث'%why)
+        return True
     def _ingest_copy_watchdog(self,key,user,ev):
         """Restart copy onto the same broadcast when YouTube ingest is dead but TikTok still flows.
 
@@ -1786,6 +1813,12 @@ class ManagedYouTube:
         if now-since<wait:
             return
         self._ingest_bad_since[key]=now
+        retries=int(ev.get('copy_retries') or 0)+1
+        self.event_update(key, copy_retries=retries)
+        if retries>=2 and snd:
+            if self._maybe_light(user, snd, 'noData/bad ×%d'%retries):
+                self.stop_sender(key)
+                return
         self.log(user,'[WATCHDOG] يوتيوب ingest=%s والمصدر يتدفق (age=%s ث)؛ إعادة copy على نفس الحدث %s'%(health,age,ev.get('broadcast_id') or ''))
         self.stop_sender(key)
 
@@ -1816,6 +1849,14 @@ class ManagedYouTube:
         self.event_update(key,youtube_health=health.get('status',''),youtube_issues=text,last_issues=text)
         if text and text!=prev:
             self.log(user,'يوتيوب يشخّص البث: '+text)
+        # GOP too long / starved ingest → YouTube loading. bitrateLow alone is not enough
+        # (measured: 3× H264 copy ~1 Mbps stayed good/ok at ~8% CPU).
+        hard=any(k in (text or '') for k in ('gopSizeLong','openGop','videoIngestionStarved'))
+        if hard:
+            entry=self.senders.get(key) or {}
+            snd=entry.get('sender')
+            if snd and self._maybe_light(user, snd, text[:80]):
+                self.stop_sender(key)
     def run_manager(self):
         checked=False
         last_tick=0.0

@@ -167,8 +167,8 @@ class Sender:
            fixed720  -> constant  720x1280 canvas, re-encodes (lighter on CPU)
         """
         mode=(self.mode_override or os.getenv('YOUTUBE_SEND_MODE','auto')).strip().lower()
-        if mode not in ('auto','copy','fixed1080','fixed720'):
-            raise ValueError('وضع الإرسال يجب أن يكون auto أو copy أو fixed1080 أو fixed720')
+        if mode not in ('auto','copy','light','fixed1080','fixed720'):
+            raise ValueError('وضع الإرسال يجب أن يكون auto أو copy أو light أو fixed1080 أو fixed720')
         # Sticky transcode is for HEVC / layout flap only. Measured 2026-09-27 on cpu-basic:
         # two fixed720 publishers used 1.67–1.85 of 2.0 quota (peak 92.6%) with YouTube
         # health still good — no headroom for a third. If this candidate is H264, copy.
@@ -195,18 +195,17 @@ class Sender:
             now=time.monotonic()
             while flap and now-flap[0]>600:flap.popleft()
             if len(flap)>=int(os.getenv('YOUTUBE_FLAP_LIMIT','4')):
-                fb=os.getenv('YOUTUBE_FLAP_FALLBACK_MODE','').strip().lower()
-                # copy-first: resolution flap must not switch to transcode unless operator set fixed*.
-                if fb in ('fixed1080','fixed720'):
+                fb=os.getenv('YOUTUBE_FLAP_FALLBACK_MODE','light').strip().lower()
+                if fb in ('light','fixed1080','fixed720'):
                     self.sticky_mode=fb
                     mode=fb
         return mode
     def note_format_change(self):
         self.flap.append(time.monotonic())
         if len(self.flap)>=int(os.getenv('YOUTUBE_FLAP_LIMIT','4')):
-            fb=os.getenv('YOUTUBE_FLAP_FALLBACK_MODE','').strip().lower()
-            if fb in ('fixed1080','fixed720'):
-                self.log('system','تغيّرت أبعاد المصدر عدة مرات خلال 10 دقائق؛ التحول إلى كانفس ثابت (%s) بطلب المشغّل'%fb)
+            fb=os.getenv('YOUTUBE_FLAP_FALLBACK_MODE','light').strip().lower()
+            if fb in ('light','fixed1080','fixed720'):
+                self.log('system','تغيّرت أبعاد المصدر عدة مرات؛ copy لم يكفِ — ترميز خفيف (%s) بمفتاح IDR كل 2ث'%fb)
             else:
                 self.log('system','تغيّرت أبعاد المصدر عدة مرات؛ نُبقي copy ونعيد توصيل تيك توك على نفس جلسة يوتيوب')
     @staticmethod
@@ -244,12 +243,11 @@ class Sender:
         label=str(cand.get('label') or cand.get('brief') or '')
         if any(k in str(declared).lower() for k in ('h264','avc')) or any(k in label.lower() for k in ('h264','avc')):
             return None
-        mode=os.getenv('YOUTUBE_CODEC_FALLBACK_MODE','fixed720').strip().lower()
-        if mode not in ('fixed1080','fixed720'):mode='fixed720'
+        mode=os.getenv('YOUTUBE_CODEC_FALLBACK_MODE','light').strip().lower()
+        if mode not in ('light','fixed1080','fixed720'):mode='light'
         self.sticky_mode=mode
         why=('ffprobe: '+str(probed)) if probed else (('مُعلَن: '+declared) if declared else 'ترميز مجهول والفحص لم يأتِ بنتيجة')
-        self.log('system','لا يمكن نسخ المصدر كما هو ('+why+') — تحويل تلقائي إلى '+mode+
-                 '؛ هذا يمنع تجمّد الصورة عند المشاهدين عند تغيّر المقاس أو في جولات PK')
+        self.log('system','لا يمكن نسخ المصدر كما هو ('+why+') — ترميز خفيف ('+mode+') لا fixed720 الثقيل')
         return mode
     def set_probe(self,probe):
         """Injected by the manager: probe(candidate) -> {'video':..,'audio':..} or None."""
@@ -341,10 +339,22 @@ class Sender:
         enhanced=self.enhanced_advertisement(mode,candidate) if network else []
         if mode=='copy':
             video=['-c:v','copy']
-            # Repeat SPS/PPS on every IDR so a YouTube viewer who hits loading can
-            # resync without leaving the app. Video remains copy (no re-encode).
             if not self.hevc_payload(candidate):
                 video += ['-bsf:v','dump_extra=freq=keyframe']
+        elif mode=='light':
+            # YouTube 720p30 floor ~1500 kbps + GOP 2s. ultrafast keeps cpu-basic
+            # usable; measured fixed720/veryfast/4000k filled 2 cores at 2 publishers.
+            width,height,bitrate=720,1280,(os.getenv('YOUTUBE_LIGHT_BITRATE','1800k').strip() or '1800k')
+            try:
+                bufsize=str(int(str(bitrate).rstrip('kK'))*2)+'k'
+            except (TypeError, ValueError):
+                bufsize='3600k'
+            video=['-vf',self.canvas(width,height),'-c:v','libx264','-preset','ultrafast',
+                   '-tune','zerolatency','-profile:v','main',
+                   '-b:v',bitrate,'-maxrate',bitrate,'-bufsize',bufsize,
+                   '-force_key_frames','expr:gte(t,n_forced*2)',
+                   '-g','60','-keyint_min','30','-sc_threshold','0',
+                   '-pix_fmt','yuv420p','-fps_mode','cfr']
         else:
             width,height,bitrate=(1080,1920,'6000k') if mode=='fixed1080' else (720,1280,'4000k')
             # VIDEO_BITRATE was documented in the README but never read anywhere; it now caps the
