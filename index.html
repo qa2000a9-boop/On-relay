@@ -144,9 +144,8 @@ async function refresh(){
           ${x.nickname?' · '+esc(x.nickname):''}</p>
         <p>LIVE منذ: ${live?esc(fmtDur(x.live_for||0)):'—'}</p>
         <p>المصدر: ${esc(x.source||'—')}</p>
-        <p>MODE: ${esc(x.send_mode||x.relay_state||'—')}${x.transcode_reason?' · '+esc(x.transcode_reason):''}</p>
         <p>Codec: ${esc(x.codec||'—')} · ${esc(x.quality||'')} · room ${esc(x.room_id||'—')}</p>
-        <p>PID: ${x.relay_pid||'—'} · بايت: ${esc(x.bytes_received||0)} · إعادة: ${esc(x.restarts||0)} · out ${esc(x.output_seconds||0)}ث</p>
+        <p>PID: ${x.relay_pid||'—'} · بايت: ${esc(x.bytes_received||0)} · إعادة: ${esc(x.restarts||0)}</p>
         <p>آخر بايت: ${x.source_age==null||x.source_age===''?'—':(Number(x.source_age).toFixed(1)+'ث')}</p>
         <p>YouTube: ${esc(x.youtube_status||'—')} · health ${esc(x.youtube_health||'—')}${x.relay_alive?' · Relay':''}</p>
         <small>${esc(x.status||'')}${x.last_error?' · '+esc(x.last_error):''}</small>
@@ -182,7 +181,7 @@ async function refresh(){
     const lastErr=tasks.map(t=>t.last_error).filter(Boolean)[0] || (s0.logs||[]).filter(l=>/error|فشل|stall|خطأ/i.test(l.message||'')).slice(-1)[0]?.message || 'لا يوجد';
     $('mon').textContent=s0.monitor_running?'يعمل':'متوقف';
     $('nacc').textContent=String(tasks.length);
-    const _nrel=String(s0.active_relays||evs.length||0);const _cap=s0.max_concurrent_relays;$('nrel').textContent=_nrel+' / '+((_cap&&_cap>0)?_cap:'مفتوح');
+    $('nrel').textContent=String(s0.active_relays||evs.length||0)+' / '+(s0.max_concurrent_relays||'?');
     $('ncpu').textContent=(s0.load1!=null?('load '+s0.load1+' / '+ (s0.cpus||'?')+' CPU'):'—');
     $('nram').textContent=(s0.mem_avail_mb!=null?(s0.mem_avail_mb+' MB متاح / '+s0.mem_total_mb+' MB'):'—');
     $('lasterr').textContent=lastErr;

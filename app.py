@@ -537,7 +537,7 @@ def _maybe_start_direct(user, obs):
         return
     if hub.at_capacity(except_user=user):
         update(user, state='BACKOFF', status='بلغنا حد MAX_CONCURRENT_RELAYS')
-        log(user,'[RELAY] @%s waiting: at MAX_CONCURRENT_RELAYS=%s'%(user, max_concurrent_relays() or 'open'))
+        log(user,'[RELAY] @%s waiting: at MAX_CONCURRENT_RELAYS=%d'%(user, max_concurrent_relays()))
         return
     stop=threading.Event()
     title=format_session_title(obs.get('nickname') or user)[0]
@@ -596,8 +596,6 @@ def _relay_snapshot(user):
         'relay_dest':slot.get('dest') if slot else '',
         'restarts':hub.restart_count(user),
         'send_mode':snap.get('send_mode') or '',
-        'relay_state':snap.get('relay_state') or '',
-        'transcode_reason':snap.get('transcode_reason') or '',
     }
 
 def _cgroup_usage_ns():
@@ -735,9 +733,7 @@ def _check_account(user):
             log(user,'[MONITOR] @%s session/room changed; source will be refreshed'%user)
     _set_state(user,'LIVE','LIVE',**extra)
     _maybe_start_direct(user, obs)
-    # Do not require hub.busy()==False: an idle supervisor without FFmpeg used to
-    # block nudge forever while /health showed LIVE and rel=0 (On 4 LIVE, 0 senders).
-    if _oauth_automation_on() and (obs.get('sources') or []):
+    if _oauth_automation_on() and not hub.busy(user) and (obs.get('sources') or []):
         try:
             youtube.nudge_live(user, obs)
         except Exception:
@@ -790,15 +786,9 @@ def _pick_last_error(tasks_map):
             return err, u
     return last_error, last_error_user
 
-_health_cache={'t':0.0,'v':None}
-
 @app.get('/health')
 @app.get('/healthz')
 def health_public():
-    now=time.monotonic()
-    cached=_health_cache.get('v')
-    if cached is not None and now-float(_health_cache.get('t') or 0)<2.0:
-        return cached
     with lock:
         n=len(tasks);enabled=sum(1 for t in tasks.values() if t.get('enabled'))
         last_error, last_error_user=_pick_last_error(tasks)
@@ -824,31 +814,29 @@ def health_public():
                     'last_error':tsk.get('last_error') or '','source_age':rs.get('source_age'),
                     'output_seconds':rs.get('output_seconds') or 0,
                     'send_mode':rs.get('send_mode') or '',
-                    'relay_state':rs.get('relay_state') or '',
-                    'transcode_reason':rs.get('transcode_reason') or '',
                     'youtube_health':str(ye.get('youtube_health') or ''),
                     'youtube_issues':str(ye.get('youtube_issues') or '')[:120],
                     'youtube_status':str(ye.get('youtube_status') or '')})
     res=resource_snapshot()
     mgr=bool(youtube.manager_thread and youtube.manager_thread.is_alive())
-    y_events=0; y_hist=0; y_senders=0; y_status=''; y_skip=''; y_evu=''
+    y_events=0; y_hist=0; y_senders=0; y_status=''; y_skip=''
     try:
         jd=youtube.journal.read()
         y_events=len(jd.get('events') or {})
         y_hist=len(jd.get('history') or [])
-        y_evu=','.join('%s:%s:%s:id=%s:pend=%s:%s'%(
-                e.get('username') or '?', e.get('phase') or '', e.get('youtube_status') or '',
-                '1' if e.get('broadcast_id') else '0', '1' if e.get('create_pending') else '0',
-                str(e.get('note') or '')[:40])
-                       for e in (jd.get('events') or {}).values())[:320]
         y_status=str(getattr(youtube,'status_text','') or '')[:160]
         y_senders=sum(1 for e in (youtube.senders or {}).values() if e.get('thread') and e['thread'].is_alive())
         skip=getattr(youtube,'_skip_last',None) or {}
         if skip:
-            y_skip='; '.join('%s: %s'%(u,str(txt)[:80]) for u,txt in list(skip.items())[-4:])[:240]
+            y_skip='; '.join('%s: %s'%(u,str(t)[:80]) for u,t in list(skip.items())[-3:])[:200]
+        try:
+            acc=list(youtube.accounts() or [])
+            y_skip=(y_skip+(' | accounts='+','.join(acc)[:80])).strip(' |')
+        except Exception:
+            pass
     except Exception:
         pass
-    payload={'application':'running','monitor':'running' if _monitor_alive.is_set() else 'stopped',
+    return {'application':'running','monitor':'running' if _monitor_alive.is_set() else 'stopped',
             'accounts':n,'enabled':enabled,'active_relays':active,
             'max_concurrent_relays':max_concurrent_relays(),
             'source_stall_timeout':SOURCE_STALL_TIMEOUT,
@@ -863,10 +851,7 @@ def health_public():
             'youtube_manager':'running' if mgr else 'stopped',
             'youtube_status':y_status,'youtube_events':y_events,'youtube_history':y_hist,
             'youtube_senders':y_senders,'youtube_skip':y_skip,
-            'youtube_event_users':y_evu,
             'broadcasters':per}
-    _health_cache['t']=time.monotonic(); _health_cache['v']=payload
-    return payload
 
 @app.get('/api/health')
 def health_detail():
@@ -941,10 +926,6 @@ def state():
                 'last_data_time':rs.get('last_data_time'),'relay_alive':rs.get('relay_alive'),
                 'session_title':rs.get('session_title') or '','restarts':rs.get('restarts') or 0,
                 'source_age':rs.get('source_age'),
-                'send_mode':rs.get('send_mode') or '',
-                'relay_state':rs.get('relay_state') or '',
-                'transcode_reason':rs.get('transcode_reason') or '',
-                'output_seconds':rs.get('output_seconds') or 0,
                 'youtube_health':str(ye.get('youtube_health') or ''),
                 'youtube_issues':str(ye.get('youtube_issues') or '')[:120],
                 'youtube_status':str(ye.get('youtube_status') or ('relay' if rs.get('relay_alive') else (t.get('state') or '')))})

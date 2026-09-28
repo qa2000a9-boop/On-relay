@@ -28,36 +28,19 @@ def rtmp_configured():
     return bool(env_rtmp_destination())
 
 
-def _open_cap(raw, default='0'):
-    """0 / open / unlimited = no global cap. Hub still 0-or-1 per broadcaster."""
-    s = str(raw if raw is not None else default).strip().lower()
-    if s in ('', '0', 'unlimited', 'open', 'none', 'off', 'no', 'false'):
-        return 0
-    try:
-        n = int(s)
-    except (TypeError, ValueError):
-        return 0
-    return n if n > 0 else 0
-
-
 def max_concurrent_relays():
-    """Simultaneous FFmpeg publishers. 0 = every LIVE broadcaster may copy.
+    """Cap on simultaneous FFmpeg publishers. Not a quality guarantee.
 
-    Hub still enforces 0 or 1 relay per username. A positive MAX_CONCURRENT_RELAYS
-    is an optional extra cap; there is no hidden ceiling of 8.
+    Default 2: cpu-basic has carried 1 comfortably and 2 at high quota; 3+ is
+    not a pass. Operators may raise MAX_CONCURRENT_RELAYS; health reports the
+    value actually in force. Ceiling 8 is only a fork-bomb guard.
     """
-    raw = os.getenv('MAX_CONCURRENT_RELAYS')
-    if raw is None or str(raw).strip() == '':
-        raw = os.getenv('YOUTUBE_MAX_EVENTS') or '0'
-    return _open_cap(raw, '0')
-
-
-def youtube_max_events():
-    """Simultaneous YouTube events. 0 = no extra cap beyond one event per user."""
-    raw = os.getenv('YOUTUBE_MAX_EVENTS')
-    if raw is None or str(raw).strip() == '':
-        return max_concurrent_relays()
-    return _open_cap(raw, '0')
+    raw = os.getenv('MAX_CONCURRENT_RELAYS') or os.getenv('YOUTUBE_MAX_EVENTS') or '2'
+    try:
+        n = int(str(raw).strip())
+    except (TypeError, ValueError):
+        n = 2
+    return max(1, min(n, 8))
 
 
 def format_session_title(broadcaster, when=None):
@@ -162,12 +145,9 @@ class RelayHub:
 
     def at_capacity(self, except_user=None):
         with self.lock:
-            cap = max_concurrent_relays()
-            if cap <= 0:
-                return False
             n = sum(1 for u, v in self.slots.items()
                     if u != except_user and self._ffmpeg_alive(v))
-            return n >= cap
+            return n >= max_concurrent_relays()
 
     def env_key_busy(self, except_user=None):
         """A single env stream key can only accept one publisher (any owner)."""
