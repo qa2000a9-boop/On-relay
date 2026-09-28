@@ -322,13 +322,20 @@ class ManagedYouTube:
         صلاحية/حساب = قفل طويل. سقف متزامن أو خطأ عابر = قفل قصير يُفرَّغ عندما ينتهي
         حدث شقيق حتى يُفتح copy للمذيع المنتظر دون ترميز.
         """
+        hard=self._403_is_hard(reason)
+        keep=('ready','testing','live','liveStarting')
         _keys=[k for k,ev in self.journal.read()['events'].items() if ev.get('username')==user and not ev.get('closing')]
         for _k in _keys:
+            ev=self.journal.read()['events'].get(_k) or {}
+            # Soft 403 (quota/rateLimit) must not tear down a bound event that already
+            # needs FFmpeg. Finish only planned/unbound shells that cannot ingest.
+            if (not hard) and ev.get('bound') and ev.get('broadcast_id') and str(ev.get('youtube_status') or '') in keep:
+                self.log(user,'[MONITOR] 403/%s على إنشاء جديد؛ نبقي الحدث القائم %s والحالة %s'%(reason, ev.get('broadcast_id'), ev.get('youtube_status')))
+                continue
             self.event_note(_k,'يوتيوب رفض إنشاء/تحديث الحدث (%s): تحقّق من صلاحية البث المباشر وسقف الأحداث في حسابك' % reason)
             try:self.finish_event(_k)
             except Exception:self.archive_event(_k,'local_cancelled_'+str(reason))
         _rid=str(room_id or '')
-        hard=self._403_is_hard(reason)
         limit=float(os.getenv('YOUTUBE_403_BLOCK_SECONDS') or (600 if hard else 90))
         if _rid:
             self._blocked403[user+':'+_rid]={'t':time.monotonic(),'reason':str(reason or ''),'hard':hard}
@@ -1716,11 +1723,13 @@ class ManagedYouTube:
 
         if life in ('complete','revoked'):
             self.event_update(key,closing=True);self.finish_event(key);return
-        if life=='live':
-            if not ev['was_live']:
+        if life in ('live','liveStarting'):
+            if life=='live' and not ev['was_live']:
                 self.event_update(key,was_live=True,phase='live')
                 self.log(user,'[LIVE] يوتيوب أكد أن الحدث مباشر: '+ev['broadcast_id'])
-            # Now safe to ensure sender is running; viewer already watching
+            # liveStarting = transition already requested. Stopping FFmpeg here is the
+            # spinner: YouTube waits for ingest, we refuse to send. Measured On @a3dam_111
+            # 2026-09-28: youtube_status=liveStarting, relay_pid=None, events=1.
             self.start_sender(key)
             self.stream_health(key,user,ev)
             ev=self.journal.read()['events'].get(key) or ev
