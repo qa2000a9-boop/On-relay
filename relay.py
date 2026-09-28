@@ -341,6 +341,10 @@ class Sender:
         enhanced=self.enhanced_advertisement(mode,candidate) if network else []
         if mode=='copy':
             video=['-c:v','copy']
+            # Repeat SPS/PPS on every IDR so a YouTube viewer who hits loading can
+            # resync without leaving the app. Video remains copy (no re-encode).
+            if not self.hevc_payload(candidate):
+                video += ['-bsf:v','dump_extra=freq=keyframe']
         else:
             width,height,bitrate=(1080,1920,'6000k') if mode=='fixed1080' else (720,1280,'4000k')
             # VIDEO_BITRATE was documented in the README but never read anywhere; it now caps the
