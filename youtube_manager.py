@@ -1686,13 +1686,19 @@ class ManagedYouTube:
                 delay=self.scan
                 try:
                     now=time.monotonic()
-                    with self.operations:
-                        if not checked:self.check_channel();checked=True
-                        if now-last_tick>=self.scan:
-                            self.tick()
-                            last_tick=now
-                        else:
-                            self.restart_dead_senders()
+                    # Network (TikTok observe, YouTube liveStreams/liveBroadcasts) must
+                    # not run under `operations`. That lock serializes HTTP enable/disable/
+                    # settings with the manager; holding it across tick() starved those
+                    # callers for every account's round-trip (harness A/B analog).
+                    # Journal has its own lock. start_sender still gates via hub.occupy.
+                    if not checked:
+                        self.check_channel()
+                        checked=True
+                    if now-last_tick>=self.scan:
+                        self.tick()
+                        last_tick=now
+                    else:
+                        self.restart_dead_senders()
                     d=self.journal.read()
                     if not d['enabled'] and not d['events']:self.set_status('الأتمتة معطلة؛ لا إرسال ولا إنشاء أحداث')
                     dead=any(not (e.get('thread') and e['thread'].is_alive()) for e in list(self.senders.values()))
