@@ -214,6 +214,8 @@ class Sender:
             return False
         cand=self.current_candidate or {}
         blob=(str(cand.get('codec') or '')+' '+str(cand.get('label') or '')+' '+str(cand.get('brief') or '')).lower()
+        if any(k in blob for k in ('hevc','h265','hvc1')):
+            return False
         return any(k in blob for k in ('h264','avc'))
     def request_sticky(self, mode, user, reason):
         """Per-broadcaster: stick LIGHT/matchgop and end this FFmpeg only — not the Space."""
@@ -224,6 +226,7 @@ class Sender:
         self.sticky_mode=mode
         self.sticky_since=time.monotonic()
         self._recovering_copy=False
+        self._gop_w=0; self._gop_h=0
         self.log(user, '[HEALTH] %s — sticky %s (this publisher only)'%(reason[:160], mode))
         sess=self.session
         if isinstance(sess, dict):
@@ -373,11 +376,13 @@ class Sender:
             video=['-c:v','copy']
         else:
             if mode=='matchgop':
-                # Same-size closed GOP ~2s: YouTube buffers on open/8s copy (gopSizeLong / noData).
-                # Do NOT squash to 720 unless flap/HEVC policy asked for a constant canvas.
                 w=int((candidate or {}).get('width') or 0); h=int((candidate or {}).get('height') or 0)
-                if w>=16 and h>=16:
-                    vf='scale=%d:%d:flags=lanczos,setsar=1,format=yuv420p'%(w-w%2, h-h%2)
+                w,h=w-w%2,h-h%2
+                if not getattr(self,'_gop_w',0) and w>=16 and h>=16:
+                    self._gop_w,self._gop_h=w,h
+                cw,ch=int(getattr(self,'_gop_w',0) or w), int(getattr(self,'_gop_h',0) or h)
+                if cw>=16 and ch>=16:
+                    vf=self.canvas(cw,ch)
                 else:
                     vf='scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1,format=yuv420p'
                 bitrate=os.getenv('VIDEO_BITRATE','').strip() or '4500k'

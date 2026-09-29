@@ -885,10 +885,9 @@ class ManagedYouTube:
                         self.retry[user]=self.retry_min
                         break
                     except FormatChanged:
-                        # Source resolution/layout changed (PK round started or ended, app
-                        # resumed). Reconnect straight away so YouTube re-detects the new size.
                         sender.note_format_change()
-                        self.log(user,'تغيرت أبعاد صورة المصدر أثناء البث؛ إعادة الاتصال فورًا بمقاس جديد')
+                        sender.request_sticky('matchgop', user, 'PK/layout size change — keep YouTube canvas')
+                        self.log(user,'تغيرت أبعاد المصدر (جولة PK)؛ نثبت matchgop على نفس حدث يوتيوب')
                         restart_at=time.monotonic();sent=True;break
                     except Exception as e:
                         self.log(user,'تعثر إرسال الفيديو؛ نفس الحدث سيُستخدم — '+self.safe_error(e)[:160])
