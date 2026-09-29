@@ -409,6 +409,8 @@ from flv_bridge import FormatChanged
 def enabled_accounts():
     with lock:return [u for u,t in tasks.items() if t.get('enabled')]
 youtube=ManagedYouTube(FFMPEG,observe_session,log,enabled_accounts,ROOT/'youtube-api-state.json',headers_for=tiktok_headers)
+_health_cache={}
+_state_cache={}
 if FFPROBE:
     youtube.ffprobe=FFPROBE
 
@@ -789,6 +791,10 @@ def _pick_last_error(tasks_map):
 @app.get('/health')
 @app.get('/healthz')
 def health_public():
+    now=time.monotonic()
+    cached=_health_cache.get('v')
+    if cached is not None and now-float(_health_cache.get('t') or 0)<2.0:
+        return cached
     with lock:
         n=len(tasks);enabled=sum(1 for t in tasks.values() if t.get('enabled'))
         last_error, last_error_user=_pick_last_error(tasks)
@@ -836,7 +842,7 @@ def health_public():
             pass
     except Exception:
         pass
-    return {'application':'running','monitor':'running' if _monitor_alive.is_set() else 'stopped',
+    payload={'application':'running','monitor':'running' if _monitor_alive.is_set() else 'stopped',
             'accounts':n,'enabled':enabled,'active_relays':active,
             'max_concurrent_relays':max_concurrent_relays(),
             'source_stall_timeout':SOURCE_STALL_TIMEOUT,
@@ -852,6 +858,8 @@ def health_public():
             'youtube_status':y_status,'youtube_events':y_events,'youtube_history':y_hist,
             'youtube_senders':y_senders,'youtube_skip':y_skip,
             'broadcasters':per}
+    _health_cache['t']=time.monotonic(); _health_cache['v']=payload
+    return payload
 
 @app.get('/api/health')
 def health_detail():
@@ -902,6 +910,10 @@ def youtube_stop():
 
 @app.get('/api/state')
 def state():
+    now=time.monotonic()
+    cached=_state_cache.get('v')
+    if cached is not None and now-float(_state_cache.get('t') or 0)<2.0:
+        return cached
     with lock:
         yt_health={}
         try:
@@ -934,7 +946,7 @@ def state():
         try:active=sum(1 for e in youtube.senders.values() if e.get('thread') and e['thread'].is_alive())
         except Exception:pass
         last_error, last_error_user=_pick_last_error(tasks)
-        return {'tasks':task_list,'logs':events[-80:],'version':APP_VERSION,'last_error_user':last_error_user,
+        payload={'tasks':task_list,'logs':events[-80:],'version':APP_VERSION,'last_error_user':last_error_user,
                 'max_accounts':MAX_ACCOUNTS if MAX_ACCOUNTS is not None else 'بلا حد',
                 'tiktok':tiktok_state,'check_interval':INTERVAL,
                 'source_stall_timeout':SOURCE_STALL_TIMEOUT,
@@ -946,6 +958,8 @@ def state():
                 'oauth_configured':youtube.api.configured(),
                 'metadata_automation':_oauth_automation_on(),
                 'volume_ok':_ensure_root()}
+        _state_cache['t']=time.monotonic(); _state_cache['v']=payload
+        return payload
 
 @app.post('/api/accounts')
 def add(a:Account):

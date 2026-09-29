@@ -109,12 +109,16 @@ a{color:#79dcc5}
 </main>
 <script>
 const $=id=>document.getElementById(id),esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-let settingsLoaded=false,channelId='',lastY=null,polling=false,pollingSince=0;
+let settingsLoaded=false,channelId='',lastY=null,lastS=null,polling=false,pollingSince=0;
 function error(text){$('error').textContent=text;$('error').hidden=!text}
 async function api(url,method='GET',body){
-  const r=await fetch(url,{method,cache:'no-store',headers:body?{'Content-Type':'application/json'}:{},body:body?JSON.stringify(body):undefined});
-  let j;try{j=await r.json()}catch{}
-  if(!r.ok)throw Error(typeof j?.detail==='string'?j.detail:'تعذر تنفيذ الطلب');return j;
+  const ac=new AbortController(); const t=setTimeout(()=>ac.abort(),8000);
+  try{
+    const r=await fetch(url,{method,cache:'no-store',signal:ac.signal,headers:body?{'Content-Type':'application/json'}:{},body:body?JSON.stringify(body):undefined});
+    let j;try{j=await r.json()}catch{}
+    if(!r.ok)throw Error(typeof j?.detail==='string'?j.detail:'تعذر تنفيذ الطلب');
+    return j;
+  } finally {clearTimeout(t)}
 }
 function fillSettings(s){$('privacy').value=s.privacy||'public';$('titletemplate').value=s.title||'';$('desctemplate').value=s.description||'';settingsLoaded=true}
 function stateLabel(st){
@@ -130,12 +134,14 @@ async function refresh(){
       api('/api/youtube').then(v=>({v})).catch(e=>({e})),
       api('/api/state').then(v=>({v})).catch(e=>({e}))
     ]);
-    const y=ry.v||{events:[],settings:null,channel:null};
-    const s0=rs.v||{tasks:[],logs:[]};
+    if(ry.v) lastY=ry.v;
+    if(rs.v) lastS=rs.v;
+    const y=ry.v||lastY||{events:[],settings:null,channel:null};
+    const s0=rs.v||lastS||{tasks:[],logs:[]};
     const ytError=ry.e?String(ry.e.message||ry.e):'', stateError=rs.e?String(rs.e.message||rs.e):'';
-    if(ry.v)lastY=y;
     const evs=y.events||[], tasks=s0.tasks||[];
-    const notes=[]; if(ytError)notes.push(ytError); if(stateError)notes.push(stateError); error(notes.join('\n'));
+    if((ytError||stateError) && !(lastY||lastS)) error([ytError,stateError].filter(Boolean).join('\n'));
+    else error('');
 
     $('tasks').innerHTML=tasks.length?tasks.map(x=>{
       const live=x.state==='LIVE';
