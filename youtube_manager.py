@@ -1664,7 +1664,6 @@ class ManagedYouTube:
                 issues.append('%s [%s] %s'%(i.get('type',''),sev,i.get('reason','')))
         text=' | '.join(issues)
         prev=ev.get('last_issues')
-        prev_health=str(ev.get('youtube_health') or '')
         status=str(health.get('status') or '')
         self.event_update(key,youtube_health=status,youtube_issues=text,last_issues=text)
         if text and text!=prev:
@@ -1680,11 +1679,7 @@ class ManagedYouTube:
             snap=sender.snapshot() or {}
             out=float(snap.get('output_seconds') or 0)
             mode=(snap.get('send_mode') or sender.send_mode() or '')
-            copy_like=mode in ('','auto','copy') and not sender.sticky_mode
-            # out>=20 skips the first noData of a fresh ingest. It also blocked the
-            # measured failure: copy stall-restarts with out=0 after YouTube had been good.
-            ready=out>=20 or (nodata and prev_health.lower()=='good')
-            if copy_like and ready:
+            if out>=20 and mode in ('','auto','copy') and not sender.sticky_mode:
                 sender.request_sticky('matchgop', user, 'YouTube %s (out=%.0fs copy not ingesting for viewers)'%(status or text[:40], out))
     def run_manager(self):
         checked=False

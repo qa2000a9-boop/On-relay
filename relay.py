@@ -565,9 +565,7 @@ class Sender:
             except queue.Empty:
                 silent = time.monotonic() - sess['last']
                 if self._stall_seconds() and silent > self._stall_seconds():
-                    # End this HTTP pump only. Killing FFmpeg here is the viewer freeze
-                    # (YouTube holds the last frame, then a new ingest). Watchdog splices.
-                    sess['source_gap'] = True
+                    sess['error'] = 'صمت من تيك توك (%.0f ث بلا بايت)' % silent
                     return
                 continue
             pending = None
@@ -588,8 +586,6 @@ class Sender:
             sess['timeouts'] = 0
             if not chunk:
                 continue
-            sess['source_gap'] = False
-            sess['reattach_fails'] = 0
             sess['last'] = time.monotonic()
             with self.lock:
                 self.data['source_bytes'] += len(chunk)
@@ -627,6 +623,8 @@ class Sender:
         a 1–2 s TikTok URL refresh into the same process.
         """
         if not refresh or p is None or p.stdin is None or p.poll() is not None:
+            return None
+        if int(sess.get('reattaches') or 0) >= 8:
             return None
         sess['swapping'] = True
         sess['swap_source'] = True
@@ -887,29 +885,22 @@ class Sender:
                         self.sticky_mode=None
                         self.sticky_since=0.0
                         self._recovering_copy=False
-                stalled_src = bool(
-                    (stall_limit and now - _fresh > stall_limit and (not sess.get('swapping') or swap_for > stall_limit))
-                    or sess.get('source_gap') or sess.get('ended')
-                    or (pump is not None and not pump.is_alive() and response is not None and not stop.is_set()
-                        and not sess.get('force_stop') and p.poll() is None)
-                )
-                if stalled_src:
-                    last_try = float(sess.get('reattach_try') or 0)
-                    if now - last_try >= max(1.0, stall_limit or 12.0):
-                        sess['reattach_try'] = now
-                        attached = self._try_reattach(user, p, bridge, sess, stop, refresh,
-                                                      read_timeout, retries, response, pump)
-                        if attached:
-                            response, pump = attached
-                            sess['source_gap'] = False
-                            sess['ended'] = False
-                            sess['error'] = ''
-                            sess['reattach_fails'] = 0
-                            continue
-                        sess['reattach_fails'] = int(sess.get('reattach_fails') or 0) + 1
-                        if now - float(sess.get('hold_log_at') or 0) > 60:
-                            self.log(user, '[RELAY] تيك توك صامت منذ %.0f ث؛ نُبقي نسخ FFmpeg على يوتيوب بلا قتل'% (now - _fresh))
-                            sess['hold_log_at'] = now
+                if stall_limit and now - _fresh > stall_limit and (not sess.get('swapping') or swap_for > stall_limit):
+                    attached = self._try_reattach(user, p, bridge, sess, stop, refresh,
+                                                  read_timeout, retries, response, pump)
+                    if attached:
+                        response, pump = attached
+                        continue
+                    # نُفيق الخيط أولًا (قد يكون محبوسًا في write على أنبوب ممتلئ)، ثم نرفع:
+                    # إغلاق stdin يجعل FFmpeg يرى EOF ويتوقف بلطف بدل SIGKILL.
+                    sess['force_stop'] = True
+                    if p.stdin:
+                        try:
+                            p.stdin.close()
+                        except (OSError, ValueError):
+                            pass
+                    raise SourceStalled('انقطع تدفق المصدر منذ %.0f ث (FFmpeg ما زال حيًا، '
+                                        'ويوتيوب يبقى على آخر ثانية وصلته)' % (now - _fresh))
                 rc = p.poll()
                 if rc is not None:
                     if sess['format_changed']:
@@ -926,17 +917,13 @@ class Sender:
                         self.log(user, 'FFmpeg خرج برمز %s%s%s%s' % (
                             rc, ' — ' + '؛ '.join(diagnostics[-3:]) if diagnostics else '؛ لم يظهر سبب مصنّف', blame, tail))
                     break
-                if now - progress['last'] > progress_limit and not stalled_src:
+                if now - progress['last'] > progress_limit:
                     raise SourceStalled('لم يتقدّم FFmpeg منذ %.0f ث' % (now - progress['last']))
                 if sess['ended'] and not sess['error']:
-                    # HTTP closed: splice a new TikTok FLV into the same FFmpeg (copy).
-                    sess['ended'] = False
-                    sess['source_gap'] = True
+                    self.log(user, '[MONITOR] أغلق تيك توك الاستجابة؛ الجلسة تُعاد من جديد')
+                    break
                 if sess['error']:
-                    # TikTok read fault is not a YouTube ingest fault — hold copy, retry source.
-                    self.log(user, '[RELAY] مصدر تيك توك: %s — نُبقي جلسة يوتيوب' % str(sess['error'])[:120])
-                    sess['error'] = ''
-                    sess['source_gap'] = True
+                    raise SourceStalled(sess['error'])
                 if response is not None and now >= next_report:
                     # بمعدل مضبوط: لا logging لكل بايت (كان سيملأ السجل في دقائق).
                     next_report = now + max(15, int(os.getenv('YOUTUBE_WATCHDOG_REPORT_SECONDS', '60')))
