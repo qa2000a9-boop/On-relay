@@ -4,7 +4,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg ca-certi
 RUN ffmpeg -hide_banner -h protocol=rtmps 2>&1 | grep -q rtmp_enhanced_codecs
 WORKDIR /app
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir -U -r requirements.txt
 COPY app.py relay.py youtube_api.py youtube_manager.py flv_bridge.py tiktok_auth.py ingest.py index.html ./
 COPY verify.sh verify_tokens.py probe_live.py test_watchdog.py test_lifecycle.py test_relay.py test_concurrency.py ./
 
@@ -24,17 +24,17 @@ ENV TZ=Asia/Baghdad \
     YOUTUBE_GOP=60 \
     YOUTUBE_INPUT_RECOVERY=1 \
     YOUTUBE_PREFER_H264=1 \
-    YOUTUBE_CODEC_FALLBACK_MODE=fixed720 \
+    YOUTUBE_CODEC_FALLBACK_MODE=matchgop \
     YOUTUBE_RETRY_MIN=1 \
     YOUTUBE_RETRY_MAX=60 \
     YOUTUBE_SOURCE_LIMIT=6 \
     YOUTUBE_FORMAT_GUARD=on \
     YOUTUBE_FLAP_LIMIT=4 \
-    YOUTUBE_FLAP_FALLBACK_MODE=fixed720 \
+    YOUTUBE_FLAP_FALLBACK_MODE=matchgop \
     YOUTUBE_X264_PRESET=veryfast \
     YOUTUBE_CRF=22 \
     YOUTUBE_FIFO_TIMESHIFT=0 \
-    YOUTUBE_HEALTH_INTERVAL=180 \
+    YOUTUBE_HEALTH_INTERVAL=60 \
     YOUTUBE_OBS_HOLD_SECONDS=900 \
     YOUTUBE_SOURCE_RETRY=15 \
     YOUTUBE_FORCE_GAP=5 \
