@@ -369,7 +369,7 @@ def rank_sources(source):
         compat=2 if h264 else (1 if not hevc else 0)
         # Extreme bitrates often stall FFmpeg/YouTube on small hosts.
         rate_score=rate if rate<=6500 else max(0,13000-rate)
-        score=(flv, compat, quality, pixels, rate_score, not assumed)
+        score=(compat, pixels, flv, quality, rate_score, not assumed)
         item={'url':url,'media':media,'codec':codec,'quality_name':str(label),
               'resolution':res,'width':width,'height':height,'bitrate':rate,
               'label':str(label)+((' · '+res) if res else '')+' · '+(codec or 'غير محدد')+((' · '+media.upper()) if media!='flv' else ''),
