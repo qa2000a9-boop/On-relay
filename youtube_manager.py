@@ -325,8 +325,8 @@ class ManagedYouTube:
         with self.operations:
             d=self.journal.read()
             clean={k:str(values.get(k,'')).strip() for k in ('name','privacy','title','description','send_mode')}
-            if clean['send_mode'] and clean['send_mode'] not in ('auto','copy','fixed1080','fixed720'):
-                raise ValueError('وضع الإرسال يجب أن يكون auto أو copy أو fixed1080 أو fixed720')
+            if clean['send_mode'] and clean['send_mode'] not in ('auto','copy','fixed1080','fixed720','matchgop'):
+                raise ValueError('وضع الإرسال يجب أن يكون auto أو copy أو fixed1080 أو fixed720 أو matchgop')
             if clean['privacy'] not in ('public','unlisted','private'):raise ValueError('خصوصية غير صالحة')
             if 'send_mode' in values:
                 # The ingestion mode is safe to change mid-broadcast: it only decides what the
@@ -1646,7 +1646,7 @@ class ManagedYouTube:
         (videoResolutionUnsupported / videoCodec) and why playback stalls (gopSizeLong /
         openGop). Surfacing it replaces guesswork with ground truth. Polled on a slower
         cadence than the life-cycle check so it stays inside the quota budget."""
-        interval=max(60,int(os.getenv('YOUTUBE_HEALTH_INTERVAL','180')))
+        interval=max(45,int(os.getenv('YOUTUBE_HEALTH_INTERVAL','60')))
         if time.time()-float(ev.get('last_health') or 0)<interval:return
         stream_id=(self.journal.read()['streams'].get(user) or {}).get('id')
         if not stream_id:return
@@ -1661,9 +1661,23 @@ class ManagedYouTube:
                 issues.append('%s [%s] %s'%(i.get('type',''),sev,i.get('reason','')))
         text=' | '.join(issues)
         prev=ev.get('last_issues')
-        self.event_update(key,youtube_health=health.get('status',''),youtube_issues=text,last_issues=text)
+        status=str(health.get('status') or '')
+        self.event_update(key,youtube_health=status,youtube_issues=text,last_issues=text)
         if text and text!=prev:
             self.log(user,'يوتيوب يشخّص البث: '+text)
+        # Copy that YouTube cannot play (noData / open GOP / long GOP) → same-size closed GOP.
+        # Per-sender only; does not restart the Space or other publishers.
+        blob=(text+' '+status).lower()
+        gop_bad=any(k in blob for k in ('gopsizelong','gopsizeover','opengop'))
+        nodata=status.lower()=='nodata'
+        entry=self.senders.get(key)
+        sender=entry['sender'] if entry and entry.get('thread') and entry['thread'].is_alive() else None
+        if sender and (gop_bad or nodata):
+            snap=sender.snapshot() or {}
+            out=float(snap.get('output_seconds') or 0)
+            mode=(snap.get('send_mode') or sender.send_mode() or '')
+            if out>=20 and mode in ('','auto','copy') and not sender.sticky_mode:
+                sender.request_sticky('matchgop', user, 'YouTube %s (out=%.0fs copy not ingesting for viewers)'%(status or text[:40], out))
     def run_manager(self):
         checked=False
         last_tick=0.0

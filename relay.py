@@ -162,8 +162,8 @@ class Sender:
            fixed720  -> constant  720x1280 canvas, re-encodes (lighter on CPU)
         """
         mode=(self.mode_override or os.getenv('YOUTUBE_SEND_MODE','auto')).strip().lower()
-        if mode not in ('auto','copy','fixed1080','fixed720'):
-            raise ValueError('وضع الإرسال يجب أن يكون auto أو copy أو fixed1080 أو fixed720')
+        if mode not in ('auto','copy','fixed1080','fixed720','matchgop'):
+            raise ValueError('وضع الإرسال يجب أن يكون auto أو copy أو fixed1080 أو fixed720 أو matchgop')
         # Sticky transcode is for HEVC / layout flap only. Measured 2026-09-27 on cpu-basic:
         # two fixed720 publishers used 1.67–1.85 of 2.0 quota (peak 92.6%) with YouTube
         # health still good — no headroom for a third. If this candidate is H264, copy.
@@ -215,6 +215,24 @@ class Sender:
         cand=self.current_candidate or {}
         blob=(str(cand.get('codec') or '')+' '+str(cand.get('label') or '')+' '+str(cand.get('brief') or '')).lower()
         return any(k in blob for k in ('h264','avc'))
+    def request_sticky(self, mode, user, reason):
+        """Per-broadcaster: stick LIGHT/matchgop and end this FFmpeg only — not the Space."""
+        mode=(mode or 'matchgop').strip().lower()
+        if mode not in ('matchgop','fixed720','fixed1080'): mode='matchgop'
+        if self.sticky_mode==mode and self.session:
+            return False
+        self.sticky_mode=mode
+        self.sticky_since=time.monotonic()
+        self._recovering_copy=False
+        self.log(user, '[HEALTH] %s — sticky %s (this publisher only)'%(reason[:160], mode))
+        sess=self.session
+        if isinstance(sess, dict):
+            sess['force_stop']=True
+        p=self.process
+        if p is not None and p.stdin:
+            try: p.stdin.close()
+            except (OSError, ValueError): pass
+        return True
     def note_format_change(self):
         self.flap.append(time.monotonic())
         if len(self.flap)>=int(os.getenv('YOUTUBE_FLAP_LIMIT','4')):
@@ -254,8 +272,8 @@ class Sender:
         label=str(cand.get('label') or cand.get('brief') or '')
         if any(k in str(declared).lower() for k in ('h264','avc')) or any(k in label.lower() for k in ('h264','avc')):
             return None
-        mode=os.getenv('YOUTUBE_CODEC_FALLBACK_MODE','fixed720').strip().lower()
-        if mode not in ('fixed1080','fixed720'):mode='fixed720'
+        mode=os.getenv('YOUTUBE_CODEC_FALLBACK_MODE','matchgop').strip().lower()
+        if mode not in ('fixed1080','fixed720','matchgop'):mode='matchgop'
         self.sticky_mode=mode
         self.sticky_since=time.monotonic()
         self._recovering_copy=False
@@ -354,14 +372,21 @@ class Sender:
         if mode=='copy':
             video=['-c:v','copy']
         else:
-            width,height,bitrate=(1080,1920,'6000k') if mode=='fixed1080' else (720,1280,'4000k')
-            # VIDEO_BITRATE was documented in the README but never read anywhere; it now caps the
-            # transcode path (copy mode never re-encodes, so it has no bitrate to set).
-            bitrate=os.getenv('VIDEO_BITRATE','').strip() or bitrate
-            bufsize=str(int(int(bitrate[:-1])*1.5))+'k'
-            # A constant canvas is the only thing that guarantees YouTube always receives
-            # frames whose real size matches the signalled one, whatever the phone does.
-            video=['-vf',self.canvas(width,height),'-c:v','libx264','-preset',os.getenv('YOUTUBE_X264_PRESET','veryfast'),
+            if mode=='matchgop':
+                # Same-size closed GOP ~2s: YouTube buffers on open/8s copy (gopSizeLong / noData).
+                # Do NOT squash to 720 unless flap/HEVC policy asked for a constant canvas.
+                w=int((candidate or {}).get('width') or 0); h=int((candidate or {}).get('height') or 0)
+                if w>=16 and h>=16:
+                    vf='scale=%d:%d:flags=lanczos,setsar=1,format=yuv420p'%(w-w%2, h-h%2)
+                else:
+                    vf='scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1,format=yuv420p'
+                bitrate=os.getenv('VIDEO_BITRATE','').strip() or '4500k'
+            else:
+                width,height,bitrate=(1080,1920,'6000k') if mode=='fixed1080' else (720,1280,'4000k')
+                vf=self.canvas(width,height)
+                bitrate=os.getenv('VIDEO_BITRATE','').strip() or bitrate
+            bufsize=str(int(int(str(bitrate).rstrip('kK'))*1.5))+'k'
+            video=['-vf',vf,'-c:v','libx264','-preset',os.getenv('YOUTUBE_X264_PRESET','veryfast'),
                    '-tune','zerolatency','-profile:v','high','-crf',os.getenv('YOUTUBE_CRF','22'),
                    # -b:v is what makes VIDEO_BITRATE real: -crf alone lets x264 roam and
                    # -maxrate only clamps the peaks, so a "4000k" promise to YouTube was not kept.
