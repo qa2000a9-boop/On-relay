@@ -191,7 +191,7 @@ class Sender:
             now=time.monotonic()
             while flap and now-flap[0]>600:flap.popleft()
             if len(flap)>=int(os.getenv('YOUTUBE_FLAP_LIMIT','4')):
-                mode=os.getenv('YOUTUBE_FLAP_FALLBACK_MODE','matchgop').strip().lower()
+                mode=os.getenv('YOUTUBE_FLAP_FALLBACK_MODE','fixed720').strip().lower()
                 if mode not in ('fixed1080','fixed720'):mode='fixed720'
                 self.sticky_mode=mode
                 self.sticky_since=time.monotonic()
@@ -214,8 +214,6 @@ class Sender:
             return False
         cand=self.current_candidate or {}
         blob=(str(cand.get('codec') or '')+' '+str(cand.get('label') or '')+' '+str(cand.get('brief') or '')).lower()
-        if any(k in blob for k in ('hevc','h265','hvc1')):
-            return False
         return any(k in blob for k in ('h264','avc'))
     def request_sticky(self, mode, user, reason):
         """Per-broadcaster: stick LIGHT/matchgop and end this FFmpeg only — not the Space."""
@@ -226,7 +224,6 @@ class Sender:
         self.sticky_mode=mode
         self.sticky_since=time.monotonic()
         self._recovering_copy=False
-        self._gop_w=0; self._gop_h=0
         self.log(user, '[HEALTH] %s — sticky %s (this publisher only)'%(reason[:160], mode))
         sess=self.session
         if isinstance(sess, dict):
@@ -239,7 +236,7 @@ class Sender:
     def note_format_change(self):
         self.flap.append(time.monotonic())
         if len(self.flap)>=int(os.getenv('YOUTUBE_FLAP_LIMIT','4')):
-            self.log('system','تغيّرت أبعاد المصدر عدة مرات خلال 10 دقائق؛ التحول تلقائيًا إلى كانفس ثابت (%s) لمنع تكرار الانقطاع'%os.getenv('YOUTUBE_FLAP_FALLBACK_MODE','matchgop'))
+            self.log('system','تغيّرت أبعاد المصدر عدة مرات خلال 10 دقائق؛ التحول تلقائيًا إلى كانفس ثابت (%s) لمنع تكرار الانقطاع'%os.getenv('YOUTUBE_FLAP_FALLBACK_MODE','fixed720'))
     @staticmethod
     def copy_is_safe(declared,probed):
         """Stream copy is allowed only on positive proof of H.264, never on absence of evidence.
@@ -376,13 +373,11 @@ class Sender:
             video=['-c:v','copy']
         else:
             if mode=='matchgop':
+                # Same-size closed GOP ~2s: YouTube buffers on open/8s copy (gopSizeLong / noData).
+                # Do NOT squash to 720 unless flap/HEVC policy asked for a constant canvas.
                 w=int((candidate or {}).get('width') or 0); h=int((candidate or {}).get('height') or 0)
-                w,h=w-w%2,h-h%2
-                if not getattr(self,'_gop_w',0) and w>=16 and h>=16:
-                    self._gop_w,self._gop_h=w,h
-                cw,ch=int(getattr(self,'_gop_w',0) or w), int(getattr(self,'_gop_h',0) or h)
-                if cw>=16 and ch>=16:
-                    vf=self.canvas(cw,ch)
+                if w>=16 and h>=16:
+                    vf='scale=%d:%d:flags=lanczos,setsar=1,format=yuv420p'%(w-w%2, h-h%2)
                 else:
                     vf='scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1,format=yuv420p'
                 bitrate=os.getenv('VIDEO_BITRATE','').strip() or '4500k'
@@ -401,7 +396,6 @@ class Sender:
                    # people leave the YouTube app and come back to get a picture again.
                    '-force_key_frames','expr:gte(t,n_forced*2)',
                    '-g',os.getenv('YOUTUBE_GOP','60'),'-keyint_min','30','-sc_threshold','0',
-                   '-x264-params','open-gop=0:scenecut=0:keyint=%s:min-keyint=30'%os.getenv('YOUTUBE_GOP','60'),
                    '-pix_fmt','yuv420p','-fps_mode','cfr',
                    '-colorspace','bt709','-color_primaries','bt709','-color_trc','bt709']
         # Network output goes through the fifo pseudo-muxer instead of straight to flv.
@@ -761,11 +755,6 @@ class Sender:
         الإشراف في `sender_loop` التي تُعيد رصد LIVE وتبني جلسة جديدة من الصفر.
         """
         self.current_candidate = candidate
-        if self.hevc_payload(candidate) and self.sticky_mode not in ('matchgop','fixed720','fixed1080'):
-            self.sticky_mode='matchgop'
-            self.sticky_since=time.monotonic()
-            self._recovering_copy=False
-            self._gop_w=0; self._gop_h=0
         guard = os.getenv('YOUTUBE_FORMAT_GUARD', 'on').lower() in ('1', 'on', 'true', 'yes')
         hls = (candidate or {}).get('media') == 'hls'
         bridge = FLVBridge(detect_format_change=(self.send_mode() == 'copy' and guard and not hls))
@@ -928,26 +917,6 @@ class Sender:
                         self.log(user, 'FFmpeg خرج برمز %s%s%s%s' % (
                             rc, ' — ' + '؛ '.join(diagnostics[-3:]) if diagnostics else '؛ لم يظهر سبب مصنّف', blame, tail))
                     break
-                # Freeze detect without decoding. freezedetect needs a decoder — that
-                # is already transcode. Forums (SO RTSP freeze, 2026 YT GOP): copy can
-                # keep the last frame while the socket is alive; viewers see a still.
-                # If TikTok bytes still arrive and out_time does not, switch THIS
-                # publisher to same-size closed GOP 2s (matchgop), not default 720.
-                mode_now = ''
-                try:
-                    mode_now = self.send_mode()
-                except Exception:
-                    mode_now = self.sticky_mode or ''
-                src_fresh = (now - _fresh) < max(3.0, (stall_limit or 12) * 0.5)
-                ran = now - float(sess.get('spawned_at') or now)
-                if (mode_now in ('auto', 'copy', '') and not self.sticky_mode and src_fresh):
-                    frozen_out = progress['seconds'] >= 0.5 and (now - progress['last']) >= 8
-                    no_out = ran >= 12 and progress['seconds'] < 0.5
-                    if frozen_out or no_out:
-                        self.request_sticky('matchgop', user,
-                            'freeze: source flowing, ffmpeg out=%.1fs idle %.0fs' % (
-                                max(0.0, progress['seconds']), now - progress['last']))
-                        raise SourceStalled('frozen copy while source alive; switching matchgop')
                 if now - progress['last'] > progress_limit:
                     raise SourceStalled('لم يتقدّم FFmpeg منذ %.0f ث' % (now - progress['last']))
                 if sess['ended'] and not sess['error']:

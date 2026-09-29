@@ -156,13 +156,12 @@ class ManagedYouTube:
             prefer=str(os.getenv('YOUTUBE_PREFER_H264','1')).strip().lower() in ('1','on','true','yes')
             if prefer and os.getenv('YOUTUBE_SEND_MODE','auto').strip().lower() in ('auto','copy'):
                 h264=[c for c in supported if any(k in _cod(c) for k in ('h264','avc'))]
-                def _short(c):
-                    try:w=int(c.get('width') or 0);h=int(c.get('height') or 0)
-                    except (TypeError,ValueError):w=h=0
-                    return min(w,h) if w and h else 0
-                decent=[c for c in h264 if _short(c)>=720]
-                if decent:
-                    supported=decent
+                # Measured: falling through to origin HEVC then fixed720 pegged 2-core
+                # quota at 99–101% (a3dam_111). H264 hd copy of the same room was ~few % CPU.
+                if h264:
+                    supported=sorted(h264, key=lambda c: 0 if str(c.get('media') or '')=='flv' else 1)
+                else:
+                    supported=sorted(supported, key=lambda c: 0 if str(c.get('media') or '')=='flv' else 1)
             out=supported
         else:
             raise RuntimeError('YOUTUBE_VIDEO_MODE يجب أن يكون original أو h264')
@@ -278,7 +277,7 @@ class ManagedYouTube:
             try:self.finish_event(_k)
             except Exception:self.archive_event(_k,'local_cancelled_'+str(reason))
         _rid=str(room_id or '')
-        if _rid:self._blocked403[user+':'+_rid]={'t':time.monotonic(),'reason':str(reason or '')}
+        if _rid:self._blocked403[user+':'+_rid]=time.monotonic()
         self.log(user,'[MONITOR] يوتيوب رفض إنشاء الحدث (403/%s)؛ أُغلق حدثه ويُمنع تكرار المفتاح %d ث — يُعاد الاكتشاف بعد معالجة الصلاحية'%(reason,int(float(os.getenv('YOUTUBE_403_BLOCK_SECONDS','600')))))
 
     # ---------- channel / settings ----------
@@ -508,11 +507,8 @@ class ManagedYouTube:
         # قفل رفض 403 يُفحص أولًا: بعد الإغلاق يبقى المفتاح في history والفحص اللاحق كان
         # يسمح بلوغ الحدث مرة أخرى كل دورة رفض متكررة (الرفض حصل لأن المفتاح في history).
         block=self._blocked403.get(key)
-        bt=float((block or {}).get('t') or 0) if isinstance(block,dict) else float(block or 0)
-        if bt and time.monotonic()-bt<float(os.getenv('YOUTUBE_403_BLOCK_SECONDS','600')):
-            why=str((block or {}).get('reason') or '') if isinstance(block,dict) else ''
-            tag=('403/%s'%why) if why else '403'
-            self._skip_note(user,'يوتيوب رفض إنشاء حدث لهذه الجلسة (%s) مؤخرًا؛ ننتظر %d ث قبل المحاولة من جديد'%(tag,int(float(os.getenv('YOUTUBE_403_BLOCK_SECONDS','600'))-(time.monotonic()-bt))))
+        if block and time.monotonic()-block<float(os.getenv('YOUTUBE_403_BLOCK_SECONDS','600')):
+            self._skip_note(user,'يوتيوب رفض إنشاء حدث لهذه الجلسة (403) مؤخرًا؛ ننتظر %d ث قبل المحاولة من جديد'%int(float(os.getenv('YOUTUBE_403_BLOCK_SECONDS','600'))-(time.monotonic()-block)))
             return False
         if key in d['events'] or any(h['session_key']==key for h in d['history']):return False
         dt=datetime.now(ZoneInfo('Asia/Baghdad'));settings=d['settings']
@@ -760,7 +756,7 @@ class ManagedYouTube:
                 if not since:
                     entry['idle_since']=time.monotonic()
                     continue
-                if time.monotonic()-since<3:
+                if time.monotonic()-since<20:
                     continue
                 self.log(ev.get('username') or key,
                          '[RELAY] @%s sender thread without FFmpeg; recycle'%ev.get('username'))
@@ -885,9 +881,10 @@ class ManagedYouTube:
                         self.retry[user]=self.retry_min
                         break
                     except FormatChanged:
+                        # Source resolution/layout changed (PK round started or ended, app
+                        # resumed). Reconnect straight away so YouTube re-detects the new size.
                         sender.note_format_change()
-                        sender.request_sticky('matchgop', user, 'PK/layout size change — keep YouTube canvas')
-                        self.log(user,'تغيرت أبعاد المصدر (جولة PK)؛ نثبت matchgop على نفس حدث يوتيوب')
+                        self.log(user,'تغيرت أبعاد صورة المصدر أثناء البث؛ إعادة الاتصال فورًا بمقاس جديد')
                         restart_at=time.monotonic();sent=True;break
                     except Exception as e:
                         self.log(user,'تعثر إرسال الفيديو؛ نفس الحدث سيُستخدم — '+self.safe_error(e)[:160])
@@ -1689,19 +1686,13 @@ class ManagedYouTube:
                 delay=self.scan
                 try:
                     now=time.monotonic()
-                    # Network (TikTok observe, YouTube liveStreams/liveBroadcasts) must
-                    # not run under `operations`. That lock serializes HTTP enable/disable/
-                    # settings with the manager; holding it across tick() starved those
-                    # callers for every account's round-trip (harness A/B analog).
-                    # Journal has its own lock. start_sender still gates via hub.occupy.
-                    if not checked:
-                        self.check_channel()
-                        checked=True
-                    if now-last_tick>=self.scan:
-                        self.tick()
-                        last_tick=now
-                    else:
-                        self.restart_dead_senders()
+                    with self.operations:
+                        if not checked:self.check_channel();checked=True
+                        if now-last_tick>=self.scan:
+                            self.tick()
+                            last_tick=now
+                        else:
+                            self.restart_dead_senders()
                     d=self.journal.read()
                     if not d['enabled'] and not d['events']:self.set_status('الأتمتة معطلة؛ لا إرسال ولا إنشاء أحداث')
                     dead=any(not (e.get('thread') and e['thread'].is_alive()) for e in list(self.senders.values()))

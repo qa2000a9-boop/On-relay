@@ -109,16 +109,12 @@ a{color:#79dcc5}
 </main>
 <script>
 const $=id=>document.getElementById(id),esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-let settingsLoaded=false,channelId='',lastY=null,lastS=null,polling=false,pollingSince=0;
+let settingsLoaded=false,channelId='',lastY=null,polling=false,pollingSince=0;
 function error(text){$('error').textContent=text;$('error').hidden=!text}
 async function api(url,method='GET',body){
-  const ac=new AbortController(); const t=setTimeout(()=>ac.abort(),8000);
-  try{
-    const r=await fetch(url,{method,cache:'no-store',signal:ac.signal,headers:body?{'Content-Type':'application/json'}:{},body:body?JSON.stringify(body):undefined});
-    let j;try{j=await r.json()}catch{}
-    if(!r.ok)throw Error(typeof j?.detail==='string'?j.detail:'تعذر تنفيذ الطلب');
-    return j;
-  } finally {clearTimeout(t)}
+  const r=await fetch(url,{method,cache:'no-store',headers:body?{'Content-Type':'application/json'}:{},body:body?JSON.stringify(body):undefined});
+  let j;try{j=await r.json()}catch{}
+  if(!r.ok)throw Error(typeof j?.detail==='string'?j.detail:'تعذر تنفيذ الطلب');return j;
 }
 function fillSettings(s){$('privacy').value=s.privacy||'public';$('titletemplate').value=s.title||'';$('desctemplate').value=s.description||'';settingsLoaded=true}
 function stateLabel(st){
@@ -134,14 +130,12 @@ async function refresh(){
       api('/api/youtube').then(v=>({v})).catch(e=>({e})),
       api('/api/state').then(v=>({v})).catch(e=>({e}))
     ]);
-    if(ry.v) lastY=ry.v;
-    if(rs.v) lastS=rs.v;
-    const y=ry.v||lastY||{events:[],settings:null,channel:null};
-    const s0=rs.v||lastS||{tasks:[],logs:[]};
+    const y=ry.v||{events:[],settings:null,channel:null};
+    const s0=rs.v||{tasks:[],logs:[]};
     const ytError=ry.e?String(ry.e.message||ry.e):'', stateError=rs.e?String(rs.e.message||rs.e):'';
+    if(ry.v)lastY=y;
     const evs=y.events||[], tasks=s0.tasks||[];
-    if((ytError||stateError) && !(lastY||lastS)) error([ytError,stateError].filter(Boolean).join('\n'));
-    else error('');
+    const notes=[]; if(ytError)notes.push(ytError); if(stateError)notes.push(stateError); error(notes.join('\n'));
 
     $('tasks').innerHTML=tasks.length?tasks.map(x=>{
       const live=x.state==='LIVE';
@@ -219,7 +213,7 @@ $('tokcheck').onclick=async()=>{const u=$('tokuser').value.trim();if(!u){tokShow
   try{$('tokcheck').disabled=true;const r=await api('/api/tiktok/token/check/'+encodeURIComponent(u),'POST');tokShow(esc(r.message||r.result||''))}catch(e){tokShow(esc(e.message))}finally{$('tokcheck').disabled=false}};
 $('sendmodeset').onclick=async()=>{try{$('sendmodeset').disabled=true;await api('/api/youtube/settings','POST',{send_mode:$('sendmode').value});await refresh()}catch(e){error(e.message)}finally{$('sendmodeset').disabled=false}};
 $('ytcheck').onclick=async()=>{try{$('ytcheck').disabled=true;const j=await api('/api/youtube/check','POST');channelId=j.channel.id;await refresh();alert('القناة: '+j.channel.title)}catch(e){error(e.message)}finally{$('ytcheck').disabled=false}};
-$('ytstart').onclick=async()=>{try{if(!channelId){const j=await api('/api/youtube/check','POST');channelId=j.channel&&j.channel.id;if(!channelId)throw Error('تعذر قراءة معرف القناة من OAuth');}if(!confirm('تفعيل Relay التلقائي إلى يوتيوب؟'))return;await api('/api/youtube/start','POST',{channel_id:channelId});await refresh()}catch(e){error(e.message)}};
+$('ytstart').onclick=async()=>{try{if(!channelId)throw Error('افحص OAuth أولًا');if(!confirm('تفعيل Relay التلقائي إلى يوتيوب؟'))return;await api('/api/youtube/start','POST',{channel_id:channelId});await refresh()}catch(e){error(e.message)}};
 $('ytstop').onclick=async()=>{if(!confirm('إيقاف الأتمتة وإنهاء البث الجاري؟'))return;try{await api('/api/youtube/stop','POST');await refresh()}catch(e){error(e.message)}};
 $('settingsform').onsubmit=async e=>{e.preventDefault();try{await api('/api/youtube/settings','POST',{name:'',privacy:$('privacy').value,title:$('titletemplate').value,description:$('desctemplate').value});settingsLoaded=false;await refresh()}catch(e){error(e.message)}};
 $('add').onsubmit=async e=>{e.preventDefault();try{await api('/api/accounts','POST',{username:$('username').value,token:$('token').value});$('username').value='';$('token').value='';await refresh()}catch(e){error(e.message)}};
