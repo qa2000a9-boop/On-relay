@@ -100,6 +100,10 @@ class Sender:
         # event. Without this the flap window expires after 10 quiet minutes and the
         # sender silently drops back to copy mode, restarting the whole failure loop.
         self.sticky_mode=None
+        self.sticky_since=0.0
+        self.copy_recovery_fails=0
+        self._recovering_copy=False
+        self._last_light_output=0.0
         # Candidate handed to send_mode() so the codec rule can judge the real source.
         self.current_candidate=None
         # Journal setting wins over the environment so the mode can be changed from the UI
@@ -164,12 +168,13 @@ class Sender:
         # two fixed720 publishers used 1.67–1.85 of 2.0 quota (peak 92.6%) with YouTube
         # health still good — no headroom for a third. If this candidate is H264, copy.
         if self.sticky_mode:
-            cand=self.current_candidate or {}
-            blob=(str(cand.get('codec') or '')+' '+str(cand.get('label') or '')+' '+str(cand.get('brief') or '')).lower()
-            if any(k in blob for k in ('h264','avc')):
-                self.sticky_mode=None
-            else:
-                return self.sticky_mode
+            # Do NOT drop LIGHT just because the next TikTok label says h264.
+            # That path produced COPY with output_seconds=0 on the same ingest
+            # (LIGHT healthy ~45s → copy restart → out=0). Recovery is gated.
+            if self._may_attempt_copy_recovery():
+                self._recovering_copy=True
+                return 'copy'
+            return self.sticky_mode
         # Stream copy is only legal for H.264 in FLV. Before trusting TikTok's own codec label,
         # the caller may hand us the candidate it is about to send (see current_candidate).
         if mode in ('auto','copy') and self.current_candidate is not None:
@@ -189,7 +194,27 @@ class Sender:
                 mode=os.getenv('YOUTUBE_FLAP_FALLBACK_MODE','fixed720').strip().lower()
                 if mode not in ('fixed1080','fixed720'):mode='fixed720'
                 self.sticky_mode=mode
+                self.sticky_since=time.monotonic()
+                self._recovering_copy=False
         return mode
+    def _may_attempt_copy_recovery(self):
+        """LIGHT→COPY only after a stable light run and a verified H.264 source.
+
+        Isolated-handoff harness (SIMULATED): start copy, require bytes>0, then
+        kill light — PASS. Naive sticky-clear on h264 label — the production bug.
+        """
+        if str(os.getenv('YOUTUBE_COPY_RECOVERY','1')).strip().lower() in ('0','false','off','no'):
+            return False
+        if self.copy_recovery_fails>=int(os.getenv('YOUTUBE_COPY_RECOVERY_MAX_FAILS','2')):
+            return False
+        need=max(45.0, float(os.getenv('YOUTUBE_COPY_RECOVERY_SECONDS','90')))
+        if not self.sticky_since or (time.monotonic()-self.sticky_since)<need:
+            return False
+        if float(self._last_light_output or 0)<20:
+            return False
+        cand=self.current_candidate or {}
+        blob=(str(cand.get('codec') or '')+' '+str(cand.get('label') or '')+' '+str(cand.get('brief') or '')).lower()
+        return any(k in blob for k in ('h264','avc'))
     def note_format_change(self):
         self.flap.append(time.monotonic())
         if len(self.flap)>=int(os.getenv('YOUTUBE_FLAP_LIMIT','4')):
@@ -232,6 +257,8 @@ class Sender:
         mode=os.getenv('YOUTUBE_CODEC_FALLBACK_MODE','fixed720').strip().lower()
         if mode not in ('fixed1080','fixed720'):mode='fixed720'
         self.sticky_mode=mode
+        self.sticky_since=time.monotonic()
+        self._recovering_copy=False
         why=('ffprobe: '+str(probed)) if probed else (('مُعلَن: '+declared) if declared else 'ترميز مجهول والفحص لم يأتِ بنتيجة')
         self.log('system','لا يمكن نسخ المصدر كما هو ('+why+') — تحويل تلقائي إلى '+mode+
                  '؛ هذا يمنع تجمّد الصورة عند المشاهدين عند تغيّر المقاس أو في جولات PK')
@@ -680,6 +707,11 @@ class Sender:
         # كم كان المصدر صامتًا لحظة النهاية؟ بلا هذا القياس يُحسب كل قفل ذنبًا للوجهة، بينما
         # أكثر ما يحدث أن يوتيوب أقفل لأنه لم يعد تصله بايتات (مقيس: 13-14 ث بعد صمت المصدر).
         # لا معنى للقياس في HLS (لا استجابة عندنا يقرأها الحارس) فيبقى صفرا.
+        if self.sticky_mode and not self._recovering_copy:
+            try:
+                self._last_light_output=max(float(self._last_light_output or 0), float(self.data.get('output_seconds') or 0))
+            except Exception:
+                pass
         self.last_source_gap = round(max(0.0, time.monotonic() - sess['last']), 1) \
             if (sess.get('src_metered') and sess.get('last')) else 0.0
         self.set(status='', stalled=bool(sess.get('stall_reason') or sess.get('error')), note=reason,
@@ -735,6 +767,7 @@ class Sender:
                 p = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=subprocess.PIPE, bufsize=0)
             sess['spawned'] = True
+            sess['spawned_at'] = time.monotonic()
             with self.lock:
                 self.process = p
             self.log(user, '[RELAY] بدء FFmpeg ← %s (%s)' % (candidate['label'],
@@ -814,6 +847,19 @@ class Sender:
                 swap_for = (now - float(sess.get('swap_started') or 0)) if sess.get('swapping') else 0.0
                 # swapping must not disable the stall watchdog for longer than the stall
                 # limit: refresh()+HTTP open was measured at 40–57s of frozen viewers.
+                if self._recovering_copy:
+                    ran=now-float(sess.get('spawned_at') or now)
+                    if ran>12 and progress['seconds']<0.5:
+                        self.copy_recovery_fails+=1
+                        self._recovering_copy=False
+                        self.log(user,'[RECOVERY] COPY produced no output in %.0fs; staying on %s (fail %d)'%(
+                            ran, self.sticky_mode or 'light', self.copy_recovery_fails))
+                        raise SourceStalled('COPY recovery produced no output; reverting to light')
+                    if progress['seconds']>=5:
+                        self.log(user,'[RECOVERY] COPY output verified (%.1fs); leaving light sticky'%progress['seconds'])
+                        self.sticky_mode=None
+                        self.sticky_since=0.0
+                        self._recovering_copy=False
                 if stall_limit and now - _fresh > stall_limit and (not sess.get('swapping') or swap_for > stall_limit):
                     attached = self._try_reattach(user, p, bridge, sess, stop, refresh,
                                                   read_timeout, retries, response, pump)
