@@ -277,7 +277,7 @@ class ManagedYouTube:
             try:self.finish_event(_k)
             except Exception:self.archive_event(_k,'local_cancelled_'+str(reason))
         _rid=str(room_id or '')
-        if _rid:self._blocked403[user+':'+_rid]=time.monotonic()
+        if _rid:self._blocked403[user+':'+_rid]={'t':time.monotonic(),'reason':str(reason or '')}
         self.log(user,'[MONITOR] يوتيوب رفض إنشاء الحدث (403/%s)؛ أُغلق حدثه ويُمنع تكرار المفتاح %d ث — يُعاد الاكتشاف بعد معالجة الصلاحية'%(reason,int(float(os.getenv('YOUTUBE_403_BLOCK_SECONDS','600')))))
 
     # ---------- channel / settings ----------
@@ -507,8 +507,11 @@ class ManagedYouTube:
         # قفل رفض 403 يُفحص أولًا: بعد الإغلاق يبقى المفتاح في history والفحص اللاحق كان
         # يسمح بلوغ الحدث مرة أخرى كل دورة رفض متكررة (الرفض حصل لأن المفتاح في history).
         block=self._blocked403.get(key)
-        if block and time.monotonic()-block<float(os.getenv('YOUTUBE_403_BLOCK_SECONDS','600')):
-            self._skip_note(user,'يوتيوب رفض إنشاء حدث لهذه الجلسة (403) مؤخرًا؛ ننتظر %d ث قبل المحاولة من جديد'%int(float(os.getenv('YOUTUBE_403_BLOCK_SECONDS','600'))-(time.monotonic()-block)))
+        bt=float((block or {}).get('t') or 0) if isinstance(block,dict) else float(block or 0)
+        if bt and time.monotonic()-bt<float(os.getenv('YOUTUBE_403_BLOCK_SECONDS','600')):
+            why=str((block or {}).get('reason') or '') if isinstance(block,dict) else ''
+            tag=('403/%s'%why) if why else '403'
+            self._skip_note(user,'يوتيوب رفض إنشاء حدث لهذه الجلسة (%s) مؤخرًا؛ ننتظر %d ث قبل المحاولة من جديد'%(tag,int(float(os.getenv('YOUTUBE_403_BLOCK_SECONDS','600'))-(time.monotonic()-bt))))
             return False
         if key in d['events'] or any(h['session_key']==key for h in d['history']):return False
         dt=datetime.now(ZoneInfo('Asia/Baghdad'));settings=d['settings']
@@ -1661,6 +1664,7 @@ class ManagedYouTube:
                 issues.append('%s [%s] %s'%(i.get('type',''),sev,i.get('reason','')))
         text=' | '.join(issues)
         prev=ev.get('last_issues')
+        prev_health=str(ev.get('youtube_health') or '')
         status=str(health.get('status') or '')
         self.event_update(key,youtube_health=status,youtube_issues=text,last_issues=text)
         if text and text!=prev:
@@ -1676,7 +1680,11 @@ class ManagedYouTube:
             snap=sender.snapshot() or {}
             out=float(snap.get('output_seconds') or 0)
             mode=(snap.get('send_mode') or sender.send_mode() or '')
-            if out>=20 and mode in ('','auto','copy') and not sender.sticky_mode:
+            copy_like=mode in ('','auto','copy') and not sender.sticky_mode
+            # out>=20 skips the first noData of a fresh ingest. It also blocked the
+            # measured failure: copy stall-restarts with out=0 after YouTube had been good.
+            ready=out>=20 or (nodata and prev_health.lower()=='good')
+            if copy_like and ready:
                 sender.request_sticky('matchgop', user, 'YouTube %s (out=%.0fs copy not ingesting for viewers)'%(status or text[:40], out))
     def run_manager(self):
         checked=False
