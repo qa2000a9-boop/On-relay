@@ -917,6 +917,26 @@ class Sender:
                         self.log(user, 'FFmpeg خرج برمز %s%s%s%s' % (
                             rc, ' — ' + '؛ '.join(diagnostics[-3:]) if diagnostics else '؛ لم يظهر سبب مصنّف', blame, tail))
                     break
+                # Freeze detect without decoding. freezedetect needs a decoder — that
+                # is already transcode. Forums (SO RTSP freeze, 2026 YT GOP): copy can
+                # keep the last frame while the socket is alive; viewers see a still.
+                # If TikTok bytes still arrive and out_time does not, switch THIS
+                # publisher to same-size closed GOP 2s (matchgop), not default 720.
+                mode_now = ''
+                try:
+                    mode_now = self.send_mode()
+                except Exception:
+                    mode_now = self.sticky_mode or ''
+                src_fresh = (now - _fresh) < max(3.0, (stall_limit or 12) * 0.5)
+                ran = now - float(sess.get('spawned_at') or now)
+                if (mode_now in ('auto', 'copy', '') and not self.sticky_mode and src_fresh):
+                    frozen_out = progress['seconds'] >= 0.5 and (now - progress['last']) >= 8
+                    no_out = ran >= 12 and progress['seconds'] < 0.5
+                    if frozen_out or no_out:
+                        self.request_sticky('matchgop', user,
+                            'freeze: source flowing, ffmpeg out=%.1fs idle %.0fs' % (
+                                max(0.0, progress['seconds']), now - progress['last']))
+                        raise SourceStalled('frozen copy while source alive; switching matchgop')
                 if now - progress['last'] > progress_limit:
                     raise SourceStalled('لم يتقدّم FFmpeg منذ %.0f ث' % (now - progress['last']))
                 if sess['ended'] and not sess['error']:
