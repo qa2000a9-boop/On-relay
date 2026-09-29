@@ -156,12 +156,13 @@ class ManagedYouTube:
             prefer=str(os.getenv('YOUTUBE_PREFER_H264','1')).strip().lower() in ('1','on','true','yes')
             if prefer and os.getenv('YOUTUBE_SEND_MODE','auto').strip().lower() in ('auto','copy'):
                 h264=[c for c in supported if any(k in _cod(c) for k in ('h264','avc'))]
-                # Measured: falling through to origin HEVC then fixed720 pegged 2-core
-                # quota at 99–101% (a3dam_111). H264 hd copy of the same room was ~few % CPU.
-                if h264:
-                    supported=sorted(h264, key=lambda c: 0 if str(c.get('media') or '')=='flv' else 1)
-                else:
-                    supported=sorted(supported, key=lambda c: 0 if str(c.get('media') or '')=='flv' else 1)
+                def _short(c):
+                    try:w=int(c.get('width') or 0);h=int(c.get('height') or 0)
+                    except (TypeError,ValueError):w=h=0
+                    return min(w,h) if w and h else 0
+                decent=[c for c in h264 if _short(c)>=720]
+                if decent:
+                    supported=decent
             out=supported
         else:
             raise RuntimeError('YOUTUBE_VIDEO_MODE يجب أن يكون original أو h264')
