@@ -435,6 +435,18 @@ class ManagedYouTube:
         d=self.journal.read()
         if d['enabled'] or d['events']:
             self.launch()
+            return
+        if not self.api.configured():
+            return
+        try:
+            self.check_channel(allow_switch=False)
+            self.journal.change(lambda dd: dd.update(enabled=True))
+            self.launch()
+            self.set_status('أتمتة مفعّلة عند الإقلاع')
+            self.log('youtube','أتمتة يوتيوب مفعّلة عند الإقلاع')
+        except Exception as e:
+            self.set_status('تعذر تفعيل الأتمتة: '+str(e)[:160])
+            self.log('youtube','تعذر تفعيل الأتمتة عند الإقلاع: '+type(e).__name__)
     def stop(self):
         # Process shutdown is not a user-requested end. Preserve remote events for restart recovery.
         self.shutdown.set();self.manager_stop.set()
