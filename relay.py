@@ -576,6 +576,7 @@ class Sender:
             return None
         sess['swapping'] = True
         sess['swap_source'] = True
+        sess['swap_started'] = time.monotonic()
         try:
             if response:
                 try:
@@ -606,7 +607,8 @@ class Sender:
             sess['stall_reason'] = ''
             sess['force_stop'] = False
             sess['timeouts'] = 0
-            sess['last'] = time.monotonic()
+            # Do not bump sess['last'] here: that hid 40–57s of silence from the
+            # 12s stall watchdog (measured @vimtoo.2: out frozen, age 42–57, yh still good).
             sess['reattaches'] = int(sess.get('reattaches') or 0) + 1
             self.current_candidate = cand
             self.set(source=cand.get('label') or cand.get('brief') or '', stalled=False)
@@ -809,7 +811,10 @@ class Sender:
                 # حيًا ويوتيوب يبقى على آخر ثانية — وهذا هو التعليق الذي شكا منه المستخدم.
                 # في HLS يستحيل القياس إلا على FFmpeg (هو من يفتح القائمة)، فنقبل تقدّمه.
                 _fresh = (sess['ff_last'] if response is None else sess['last'])
-                if stall_limit and not sess.get('swapping') and now - _fresh > stall_limit:
+                swap_for = (now - float(sess.get('swap_started') or 0)) if sess.get('swapping') else 0.0
+                # swapping must not disable the stall watchdog for longer than the stall
+                # limit: refresh()+HTTP open was measured at 40–57s of frozen viewers.
+                if stall_limit and now - _fresh > stall_limit and (not sess.get('swapping') or swap_for > stall_limit):
                     attached = self._try_reattach(user, p, bridge, sess, stop, refresh,
                                                   read_timeout, retries, response, pump)
                     if attached:
