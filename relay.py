@@ -401,6 +401,7 @@ class Sender:
                    # people leave the YouTube app and come back to get a picture again.
                    '-force_key_frames','expr:gte(t,n_forced*2)',
                    '-g',os.getenv('YOUTUBE_GOP','60'),'-keyint_min','30','-sc_threshold','0',
+                   '-x264-params','open-gop=0:scenecut=0:keyint=%s:min-keyint=30'%os.getenv('YOUTUBE_GOP','60'),
                    '-pix_fmt','yuv420p','-fps_mode','cfr',
                    '-colorspace','bt709','-color_primaries','bt709','-color_trc','bt709']
         # Network output goes through the fifo pseudo-muxer instead of straight to flv.
@@ -760,6 +761,11 @@ class Sender:
         الإشراف في `sender_loop` التي تُعيد رصد LIVE وتبني جلسة جديدة من الصفر.
         """
         self.current_candidate = candidate
+        if self.hevc_payload(candidate) and self.sticky_mode not in ('matchgop','fixed720','fixed1080'):
+            self.sticky_mode='matchgop'
+            self.sticky_since=time.monotonic()
+            self._recovering_copy=False
+            self._gop_w=0; self._gop_h=0
         guard = os.getenv('YOUTUBE_FORMAT_GUARD', 'on').lower() in ('1', 'on', 'true', 'yes')
         hls = (candidate or {}).get('media') == 'hls'
         bridge = FLVBridge(detect_format_change=(self.send_mode() == 'copy' and guard and not hls))
