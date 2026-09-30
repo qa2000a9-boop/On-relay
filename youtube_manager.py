@@ -845,9 +845,13 @@ class ManagedYouTube:
                 session_started=time.monotonic()
                 candidates=self._select_source(user,obs)
                 prev=getattr(sender,'current_candidate',None) or {}
-                fam=str(prev.get('quality_name') or prev.get('label') or '').strip().lower()
-                if fam and candidates:
-                    same=[c for c in candidates if str(c.get('quality_name') or c.get('label') or '').strip().lower()==fam]
+                def _pin(c):
+                    return '|'.join([str(c.get('quality_name') or c.get('label') or '').strip().lower(),
+                                     str(c.get('width') or ''), str(c.get('height') or ''),
+                                     str(c.get('media') or '')])
+                pin=_pin(prev)
+                if pin.strip('|') and candidates:
+                    same=[c for c in candidates if _pin(c)==pin]
                     if same:
                         rest=[c for c in candidates if c not in same]
                         candidates=same+rest
