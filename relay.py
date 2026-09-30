@@ -214,6 +214,8 @@ class Sender:
             return False
         cand=self.current_candidate or {}
         blob=(str(cand.get('codec') or '')+' '+str(cand.get('label') or '')+' '+str(cand.get('brief') or '')).lower()
+        if any(k in blob for k in ('hevc','h265','hvc1')):
+            return False
         return any(k in blob for k in ('h264','avc'))
     def request_sticky(self, mode, user, reason):
         """Per-broadcaster: stick LIGHT/matchgop and end this FFmpeg only — not the Space."""
@@ -373,11 +375,13 @@ class Sender:
             video=['-c:v','copy']
         else:
             if mode=='matchgop':
-                # Same-size closed GOP ~2s: YouTube buffers on open/8s copy (gopSizeLong / noData).
-                # Do NOT squash to 720 unless flap/HEVC policy asked for a constant canvas.
                 w=int((candidate or {}).get('width') or 0); h=int((candidate or {}).get('height') or 0)
-                if w>=16 and h>=16:
-                    vf='scale=%d:%d:flags=lanczos,setsar=1,format=yuv420p'%(w-w%2, h-h%2)
+                w,h=w-w%2,h-h%2
+                if not getattr(self,'_gop_w',0) and w>=16 and h>=16:
+                    self._gop_w,self._gop_h=w,h
+                cw,ch=int(getattr(self,'_gop_w',0) or w), int(getattr(self,'_gop_h',0) or h)
+                if cw>=16 and ch>=16:
+                    vf=self.canvas(cw,ch)
                 else:
                     vf='scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1,format=yuv420p'
                 bitrate=os.getenv('VIDEO_BITRATE','').strip() or '4500k'
@@ -396,6 +400,7 @@ class Sender:
                    # people leave the YouTube app and come back to get a picture again.
                    '-force_key_frames','expr:gte(t,n_forced*2)',
                    '-g',os.getenv('YOUTUBE_GOP','60'),'-keyint_min','30','-sc_threshold','0',
+                   '-x264-params','open-gop=0:scenecut=0:keyint=%s:min-keyint=30'%os.getenv('YOUTUBE_GOP','60'),
                    '-pix_fmt','yuv420p','-fps_mode','cfr',
                    '-colorspace','bt709','-color_primaries','bt709','-color_trc','bt709']
         # Network output goes through the fifo pseudo-muxer instead of straight to flv.
@@ -755,6 +760,10 @@ class Sender:
         الإشراف في `sender_loop` التي تُعيد رصد LIVE وتبني جلسة جديدة من الصفر.
         """
         self.current_candidate = candidate
+        if self.hevc_payload(candidate) and self.sticky_mode not in ('matchgop','fixed720','fixed1080'):
+            self.sticky_mode='matchgop'
+            self.sticky_since=time.monotonic()
+            self._recovering_copy=False
         guard = os.getenv('YOUTUBE_FORMAT_GUARD', 'on').lower() in ('1', 'on', 'true', 'yes')
         hls = (candidate or {}).get('media') == 'hls'
         bridge = FLVBridge(detect_format_change=(self.send_mode() == 'copy' and guard and not hls))

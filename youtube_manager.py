@@ -756,7 +756,7 @@ class ManagedYouTube:
                 if not since:
                     entry['idle_since']=time.monotonic()
                     continue
-                if time.monotonic()-since<20:
+                if time.monotonic()-since<3:
                     continue
                 self.log(ev.get('username') or key,
                          '[RELAY] @%s sender thread without FFmpeg; recycle'%ev.get('username'))
@@ -844,6 +844,13 @@ class ManagedYouTube:
                     room_id=new_room
                 session_started=time.monotonic()
                 candidates=self._select_source(user,obs)
+                prev=getattr(sender,'current_candidate',None) or {}
+                fam=str(prev.get('quality_name') or prev.get('label') or '').strip().lower()
+                if fam and candidates:
+                    same=[c for c in candidates if str(c.get('quality_name') or c.get('label') or '').strip().lower()==fam]
+                    if same:
+                        rest=[c for c in candidates if c not in same]
+                        candidates=same+rest
                 if not candidates:
                     self.log(user,'لا مرشح فيديو صالح لهذه الدورة؛ سيُحدَّث المصدر تلقائيًا')
                     stop.wait(self._backoff(user));continue
@@ -881,10 +888,17 @@ class ManagedYouTube:
                         self.retry[user]=self.retry_min
                         break
                     except FormatChanged:
-                        # Source resolution/layout changed (PK round started or ended, app
-                        # resumed). Reconnect straight away so YouTube re-detects the new size.
+                        prev=sender.current_candidate or candidate or {}
                         sender.note_format_change()
-                        self.log(user,'تغيرت أبعاد صورة المصدر أثناء البث؛ إعادة الاتصال فورًا بمقاس جديد')
+                        sender.request_sticky('matchgop', user, 'PK/layout size change — keep YouTube canvas')
+                        try:
+                            w=int(prev.get('width') or 0); h=int(prev.get('height') or 0)
+                        except (TypeError, ValueError):
+                            w=h=0
+                        w,h=w-w%2,h-h%2
+                        if w>=16 and h>=16 and not getattr(sender,'_gop_w',0):
+                            sender._gop_w,sender._gop_h=w,h
+                        self.log(user,'تغيرت أبعاد المصدر (جولة PK رباعية)؛ نثبت matchgop على نفس حدث يوتيوب')
                         restart_at=time.monotonic();sent=True;break
                     except Exception as e:
                         self.log(user,'تعثر إرسال الفيديو؛ نفس الحدث سيُستخدم — '+self.safe_error(e)[:160])
