@@ -896,11 +896,6 @@ class ManagedYouTube:
                         self.log(user,'[WATCHDOG] @%s data stalled (%s)'%(user,self.safe_error(e)[:100]))
                         if candidate is not None:
                             self.mark_unstable(user,candidate,'stalled after %.0fs'%ran)
-                            rest=candidates[candidates.index(candidate)+1:] if candidate in candidates else []
-                            nxt=next((c for c in rest if c.get('media')!='flv'), None) or (rest[0] if rest else None)
-                            if nxt:
-                                self.log(user,'[SOURCE] @%s trying fallback source %s'%(user,self._source_brief(nxt)))
-                                continue
                         stalled=True
                         self._skip_probe_once[user]=True
                         self.retry[user]=self.retry_min
@@ -1111,7 +1106,17 @@ class ManagedYouTube:
             return None
         if (obs or {}).get('status')!='live':
             return None
-        for c in self._select_source(user, obs) or []:
+        ordered=self._select_source(user, obs) or []
+        def _pin(c):
+            return '|'.join([str(c.get('quality_name') or c.get('label') or '').strip().lower(),
+                             str(c.get('width') or ''), str(c.get('height') or ''),
+                             str(c.get('media') or '')])
+        pin=self._rendition_pin.get(user) or ''
+        if pin.strip('|'):
+            same=[c for c in ordered if _pin(c)==pin]
+            if same:
+                ordered=same
+        for c in ordered:
             if c.get('media')!='hls' and c.get('url'):
                 return c
         return None

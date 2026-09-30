@@ -632,7 +632,7 @@ class Sender:
         """
         if not refresh or p is None or p.stdin is None or p.poll() is not None:
             return None
-        if int(sess.get('reattaches') or 0) >= 8:
+        if int(sess.get('reattaches') or 0) >= 24:
             return None
         sess['swapping'] = True
         sess['swap_source'] = True
@@ -656,7 +656,7 @@ class Sender:
                 new_resp = requests.get(cand['url'],
                                          headers={'Referer': 'https://www.tiktok.com/', **self.headers_for(user)},
                                          impersonate='chrome', stream=True,
-                                         timeout=(10, read_timeout))
+                                         timeout=(5, min(8, read_timeout or 8)))
                 new_resp.raise_for_status()
             except Exception as e:
                 self.log(user, '[RELAY] فشل فتح مصدر تيك توك البديل (%s)' % type(e).__name__)
@@ -897,6 +897,12 @@ class Sender:
                         self.sticky_mode=None
                         self.sticky_since=0.0
                         self._recovering_copy=False
+                if stall_limit and now - _fresh > 3 and not sess.get('swapping') and not sess.get('swap_source'):
+                    attached = self._try_reattach(user, p, bridge, sess, stop, refresh,
+                                                  read_timeout, retries, response, pump)
+                    if attached:
+                        response, pump = attached
+                        continue
                 if stall_limit and now - _fresh > stall_limit and (not sess.get('swapping') or swap_for > stall_limit):
                     attached = self._try_reattach(user, p, bridge, sess, stop, refresh,
                                                   read_timeout, retries, response, pump)
