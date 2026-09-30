@@ -212,6 +212,8 @@ class Sender:
             return False
         if float(self._last_light_output or 0)<20:
             return False
+        if getattr(self,'_no_copy_recovery', False):
+            return False
         cand=self.current_candidate or {}
         blob=(str(cand.get('codec') or '')+' '+str(cand.get('label') or '')+' '+str(cand.get('brief') or '')).lower()
         if any(k in blob for k in ('hevc','h265','hvc1')):
@@ -226,6 +228,7 @@ class Sender:
         self.sticky_mode=mode
         self.sticky_since=time.monotonic()
         self._recovering_copy=False
+        self._no_copy_recovery=True
         self.log(user, '[HEALTH] %s — sticky %s (this publisher only)'%(reason[:160], mode))
         sess=self.session
         if isinstance(sess, dict):

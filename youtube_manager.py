@@ -35,6 +35,9 @@ class ManagedYouTube:
         self.end_grace=max(15,int(os.getenv('YOUTUBE_END_GRACE','40')))
         self._unstable={}
         self._live_confirm={}
+        self._rendition_pin={}
+        self._sender_sticky={}
+        self._sender_gop={}
         # Reuse one YouTube broadcast when TikTok moves the streamer to a new session. The stream
         # key is persistent (isReusable) and the broadcast is created with enableAutoStop=false,
         # so the broadcast stays resumable and the watch URL does not change. YOUTUBE_REUSE_IDLE
@@ -718,7 +721,13 @@ class ManagedYouTube:
         # (هذا تحديدًا ما جمّد حدث viggoo313 على phase=bound مع output_seconds=0)،
         # والمرسل نفسه يحفظ مرشّحه الحالي في Sender.current_candidate — لا حاجة للقيد.
         stop=threading.Event();sender=Sender(self.ffmpeg,self.log,self.headers_for)
-        # Give the sender a real codec probe so "copy" is chosen from the payload, not a label.
+        u=ev['username']
+        if self._sender_sticky.get(u):
+            sender.sticky_mode=self._sender_sticky[u]
+            sender.sticky_since=time.monotonic()
+            sender._no_copy_recovery=True
+            gw,gh=self._sender_gop.get(u,(0,0))
+            sender._gop_w,sender._gop_h=int(gw or 0),int(gh or 0)
         sender.set_probe(self.codec_probe)
         # حين تبدأ الحافة بقبولنا فعلًا يُمسح العقاب وأثره — لا يُتركان حتى أول انقطاع لاحق
         sender.on_stable=lambda u=ev['username']: self.mark_stream_stable(u)
@@ -849,7 +858,7 @@ class ManagedYouTube:
                     return '|'.join([str(c.get('quality_name') or c.get('label') or '').strip().lower(),
                                      str(c.get('width') or ''), str(c.get('height') or ''),
                                      str(c.get('media') or '')])
-                pin=_pin(prev)
+                pin=_pin(prev) if any(_pin(prev).split('|')) else (self._rendition_pin.get(user) or '')
                 if pin.strip('|') and candidates:
                     same=[c for c in candidates if _pin(c)==pin]
                     if same:
@@ -867,7 +876,12 @@ class ManagedYouTube:
                     destination = self.destinations.get(user) or destination
                     try:
                         self.log(user,'[RELAY] @%s starting (%s)'%(user,self._source_brief(candidate)))
-                        if sender.send(user,candidate,destination,stop, refresh=lambda: self._refresh_flv(user)):sent=True
+                        if sender.send(user,candidate,destination,stop, refresh=lambda: self._refresh_flv(user)):
+                            sent=True
+                            self._rendition_pin[user]=_pin(candidate)
+                            if sender.sticky_mode:
+                                self._sender_sticky[user]=sender.sticky_mode
+                                self._sender_gop[user]=(int(getattr(sender,'_gop_w',0) or 0), int(getattr(sender,'_gop_h',0) or 0))
                     except RelayStartError as e:
                         self.log(user,'[RELAY] @%s start failed; trying fallback (%s)'%(user,self.safe_error(e)[:90]))
                         if candidate is not None:self.mark_unstable(user,candidate,'start failed')
@@ -895,6 +909,7 @@ class ManagedYouTube:
                         prev=sender.current_candidate or candidate or {}
                         sender.note_format_change()
                         sender.request_sticky('matchgop', user, 'PK/layout size change — keep YouTube canvas')
+                        self._sender_sticky[user]='matchgop'
                         try:
                             w=int(prev.get('width') or 0); h=int(prev.get('height') or 0)
                         except (TypeError, ValueError):
@@ -1514,6 +1529,9 @@ class ManagedYouTube:
                     self.log(user, '[OFFLINE] تيك توك أغلق الجلسة؛ أُوقف الإرسال ويُبقى الحدث للمراقبة')
                 self.log(user,'[RELAY] @%s stopping (TikTok LIVE ended)'%user)
                 self._unstable.pop(user,None)
+                self._rendition_pin.pop(user,None)
+                self._sender_sticky.pop(user,None)
+                self._sender_gop.pop(user,None)
                 self._live_confirm.pop(user,None)
                 self.finish_event(key)
                 self.log(user,'[CLEANUP] @%s complete'%user)
