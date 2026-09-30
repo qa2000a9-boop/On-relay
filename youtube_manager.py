@@ -864,6 +864,9 @@ class ManagedYouTube:
                     if same:
                         rest=[c for c in candidates if c not in same]
                         candidates=same+rest
+                    else:
+                        self.log(user,'[SOURCE] نُبقي المقاس المقفول؛ لا قفز 1440 بعد فصل المصدر')
+                        stop.wait(self._backoff(user));continue
                 if not candidates:
                     self.log(user,'لا مرشح فيديو صالح لهذه الدورة؛ سيُحدَّث المصدر تلقائيًا')
                     stop.wait(self._backoff(user));continue
@@ -894,8 +897,6 @@ class ManagedYouTube:
                         self.starve[user]=int(self.starve.get(user) or 0)+1
                         ran=time.monotonic()-session_started
                         self.log(user,'[WATCHDOG] @%s data stalled (%s)'%(user,self.safe_error(e)[:100]))
-                        if candidate is not None:
-                            self.mark_unstable(user,candidate,'stalled after %.0fs'%ran)
                         stalled=True
                         self._skip_probe_once[user]=True
                         self.retry[user]=self.retry_min
