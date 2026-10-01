@@ -12,7 +12,7 @@ from flv_bridge import FormatChanged
 import inspect
 
 from youtube_api import GoogleAPI, Journal, APIError
-from ingest import hub, env_rtmp_destination, rtmp_configured, format_session_title, APP_VERSION, max_concurrent_relays
+from ingest import hub, env_rtmp_destination, rtmp_configured, format_session_title, APP_VERSION, max_concurrent_relays, light_max
 
 class ManagedYouTube:
     def __init__(self,ffmpeg,observe,log,accounts,path,headers_for=None):
@@ -159,12 +159,21 @@ class ManagedYouTube:
             prefer=str(os.getenv('YOUTUBE_PREFER_H264','1')).strip().lower() in ('1','on','true','yes')
             if prefer and os.getenv('YOUTUBE_SEND_MODE','auto').strip().lower() in ('auto','copy'):
                 h264=[c for c in supported if any(k in _cod(c) for k in ('h264','avc'))]
-                # Measured: falling through to origin HEVC then fixed720 pegged 2-core
-                # quota at 99–101% (a3dam_111). H264 hd copy of the same room was ~few % CPU.
-                if h264:
-                    supported=sorted(h264, key=lambda c: 0 if str(c.get('media') or '')=='flv' else 1)
-                else:
-                    supported=sorted(supported, key=lambda c: 0 if str(c.get('media') or '')=='flv' else 1)
+                def _short(c):
+                    try:w=int(c.get('width') or 0);h=int(c.get('height') or 0)
+                    except (TypeError,ValueError):w=h=0
+                    return min(w,h) if w and h else 0
+                # Copy 720-class+ H264 (low CPU, four publishers). Origin HEVC only
+                # when a transcode slot is free. Never prefer 640p H264 (Studio black).
+                decent=[c for c in h264 if _short(c)>=720]
+                try:
+                    lights_full=not hub.light_available()
+                except Exception:
+                    lights_full=False
+                if lights_full and (decent or h264):
+                    supported=decent or h264
+                elif decent:
+                    supported=decent
             out=supported
         else:
             raise RuntimeError('YOUTUBE_VIDEO_MODE يجب أن يكون original أو h264')
@@ -182,7 +191,7 @@ class ManagedYouTube:
                 return min(w,h)>=1440 or (w*h)>=(1600*900)
             text=str(c.get('label') or c.get('brief') or '')
             return any(x in text for x in ('2160','4k','4K'))
-        if busy>=2:
+        if busy>=2 or hub.light_count()>=light_max():
             light=[c for c in out if not _too_heavy(c)]
             if light:
                 out=light
@@ -882,9 +891,12 @@ class ManagedYouTube:
                         if sender.send(user,candidate,destination,stop, refresh=lambda: self._refresh_flv(user)):
                             sent=True
                             self._rendition_pin[user]=_pin(candidate)
+                            sender.lock_gold(candidate)
+                            gw,gh=int(getattr(sender,'_gop_w',0) or 0), int(getattr(sender,'_gop_h',0) or 0)
+                            if gw>=16 and gh>=16:
+                                self._sender_gop[user]=(gw,gh)
                             if sender.sticky_mode:
                                 self._sender_sticky[user]=sender.sticky_mode
-                                self._sender_gop[user]=(int(getattr(sender,'_gop_w',0) or 0), int(getattr(sender,'_gop_h',0) or 0))
                     except RelayStartError as e:
                         self.log(user,'[RELAY] @%s start failed; trying fallback (%s)'%(user,self.safe_error(e)[:90]))
                         if candidate is not None:self.mark_unstable(user,candidate,'start failed')
@@ -904,15 +916,12 @@ class ManagedYouTube:
                     except FormatChanged:
                         prev=sender.current_candidate or candidate or {}
                         sender.note_format_change()
+                        sender.lock_gold(prev)
                         sender.request_sticky('matchgop', user, 'PK/layout size change — keep YouTube canvas')
                         self._sender_sticky[user]='matchgop'
-                        try:
-                            w=int(prev.get('width') or 0); h=int(prev.get('height') or 0)
-                        except (TypeError, ValueError):
-                            w=h=0
-                        w,h=w-w%2,h-h%2
-                        if w>=16 and h>=16 and not getattr(sender,'_gop_w',0):
-                            sender._gop_w,sender._gop_h=w,h
+                        gw,gh=int(getattr(sender,'_gop_w',0) or 0), int(getattr(sender,'_gop_h',0) or 0)
+                        if gw>=16 and gh>=16:
+                            self._sender_gop[user]=(gw,gh)
                         self.log(user,'تغيرت أبعاد المصدر (جولة PK رباعية)؛ نثبت matchgop على نفس حدث يوتيوب')
                         restart_at=time.monotonic();sent=True;break
                     except Exception as e:
@@ -1712,9 +1721,10 @@ class ManagedYouTube:
         blob=(text+' '+status).lower()
         gop_bad=any(k in blob for k in ('gopsizelong','gopsizeover','opengop'))
         nodata=status.lower()=='nodata'
+        starved=any(k in blob for k in ('videoingestionstarved','videooutputlow','videobitratelow'))
         entry=self.senders.get(key)
         sender=entry['sender'] if entry and entry.get('thread') and entry['thread'].is_alive() else None
-        if sender and (gop_bad or nodata):
+        if sender and (gop_bad or nodata or starved):
             snap=sender.snapshot() or {}
             out=float(snap.get('output_seconds') or 0)
             mode=(snap.get('send_mode') or sender.send_mode() or '')

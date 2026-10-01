@@ -6,7 +6,7 @@ import os, threading, time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-APP_VERSION = 'relay-v2.12-matchgop'
+APP_VERSION = 'relay-v2.13-quad'
 
 
 def env_rtmp_destination():
@@ -44,6 +44,21 @@ def max_concurrent_relays():
         n = 0
     # 0 = every LIVE account may copy (one FFmpeg per user). No hidden ceiling.
     return n if n > 0 else 0
+
+
+def light_max():
+    """How many x264 transcodes cpu-basic can carry. Copy does not count.
+
+    Measured: two veryfast 720 publishers used ~1.7–1.85 of a 2.0 quota.
+    A third transcode is not a pass. Default 2. Copy slots are separate
+    (MAX_CONCURRENT_RELAYS) so four H264 copies can run while at most two
+    HEVC/PK streams re-encode.
+    """
+    try:
+        n = int(str(os.getenv('YOUTUBE_LIGHT_MAX', '2')).strip() or '2')
+    except (TypeError, ValueError):
+        n = 2
+    return max(0, min(n, 8))
 
 
 def format_session_title(broadcaster, when=None):
@@ -141,6 +156,31 @@ class RelayHub:
         """FFmpeg processes actually pushing — not idle supervisor threads."""
         with self.lock:
             return sum(1 for v in self.slots.values() if self._ffmpeg_alive(v))
+
+    def light_count(self, except_user=None):
+        """Publishers currently in matchgop/fixed720/fixed1080 (CPU encode)."""
+        n = 0
+        with self.lock:
+            for u, v in self.slots.items():
+                if except_user and u == except_user:
+                    continue
+                if not self._ffmpeg_alive(v):
+                    continue
+                snd = v.get('sender')
+                mode = ''
+                try:
+                    mode = str(getattr(snd, 'sticky_mode', None) or '')
+                    if not mode and snd:
+                        snap = snd.snapshot() or {}
+                        mode = str(snap.get('send_mode') or '')
+                except Exception:
+                    mode = ''
+                if mode in ('matchgop', 'fixed720', 'fixed1080'):
+                    n += 1
+        return n
+
+    def light_available(self, except_user=None):
+        return self.light_count(except_user) < light_max()
 
     def restart_count(self, user):
         with self.lock:

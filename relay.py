@@ -104,6 +104,9 @@ class Sender:
         self.copy_recovery_fails=0
         self._recovering_copy=False
         self._last_light_output=0.0
+        self._gop_w=0
+        self._gop_h=0
+        self._no_copy_recovery=False
         # Candidate handed to send_mode() so the codec rule can judge the real source.
         self.current_candidate=None
         # Journal setting wins over the environment so the mode can be changed from the UI
@@ -191,8 +194,8 @@ class Sender:
             now=time.monotonic()
             while flap and now-flap[0]>600:flap.popleft()
             if len(flap)>=int(os.getenv('YOUTUBE_FLAP_LIMIT','4')):
-                mode=os.getenv('YOUTUBE_FLAP_FALLBACK_MODE','fixed720').strip().lower()
-                if mode not in ('fixed1080','fixed720'):mode='fixed720'
+                mode=os.getenv('YOUTUBE_FLAP_FALLBACK_MODE','matchgop').strip().lower()
+                if mode not in ('fixed1080','fixed720','matchgop'):mode='matchgop'
                 self.sticky_mode=mode
                 self.sticky_since=time.monotonic()
                 self._recovering_copy=False
@@ -203,7 +206,10 @@ class Sender:
         Isolated-handoff harness (SIMULATED): start copy, require bytes>0, then
         kill light — PASS. Naive sticky-clear on h264 label — the production bug.
         """
-        if str(os.getenv('YOUTUBE_COPY_RECOVERY','1')).strip().lower() in ('0','false','off','no'):
+        # Default OFF: going COPY again after matchgop sends a new SPS on the same
+        # YouTube event. The mobile app then flashes/freezes until the viewer force-closes
+        # it — measured on Prayer-Time-Bot / On. Opt in with YOUTUBE_COPY_RECOVERY=1.
+        if str(os.getenv('YOUTUBE_COPY_RECOVERY','0')).strip().lower() in ('0','false','off','no',''):
             return False
         if self.copy_recovery_fails>=int(os.getenv('YOUTUBE_COPY_RECOVERY_MAX_FAILS','2')):
             return False
@@ -225,6 +231,14 @@ class Sender:
         if mode not in ('matchgop','fixed720','fixed1080'): mode='matchgop'
         if self.sticky_mode==mode and self.session:
             return False
+        if not self.sticky_mode:
+            try:
+                from ingest import hub
+                if not hub.light_available():
+                    self.log(user, '[HEALTH] skip sticky %s — transcode slots full (%s)'%(mode, reason[:120]))
+                    return False
+            except Exception:
+                pass
         self.sticky_mode=mode
         self.sticky_since=time.monotonic()
         self._recovering_copy=False
@@ -241,7 +255,7 @@ class Sender:
     def note_format_change(self):
         self.flap.append(time.monotonic())
         if len(self.flap)>=int(os.getenv('YOUTUBE_FLAP_LIMIT','4')):
-            self.log('system','تغيّرت أبعاد المصدر عدة مرات خلال 10 دقائق؛ التحول تلقائيًا إلى كانفس ثابت (%s) لمنع تكرار الانقطاع'%os.getenv('YOUTUBE_FLAP_FALLBACK_MODE','fixed720'))
+            self.log('system','تغيّرت أبعاد المصدر عدة مرات خلال 10 دقائق؛ التحول تلقائيًا إلى كانفس ثابت (%s) لمنع تكرار الانقطاع'%os.getenv('YOUTUBE_FLAP_FALLBACK_MODE','matchgop'))
     @staticmethod
     def copy_is_safe(declared,probed):
         """Stream copy is allowed only on positive proof of H.264, never on absence of evidence.
@@ -271,12 +285,16 @@ class Sender:
         probed=(found or {}).get('video')
         declared=str(cand.get('codec') or '')
         if self.copy_is_safe(declared,probed):return None
-        # Live measurement: Prayer @c_emad3 was labelled hd 1280p H264 then stuck on
-        # sticky fixed720 (~70% of a 2-core quota for one stream). A flaky ffprobe
-        # must not re-encode a declared H.264 rendition — copy is the quality path.
         label=str(cand.get('label') or cand.get('brief') or '')
         if any(k in str(declared).lower() for k in ('h264','avc')) or any(k in label.lower() for k in ('h264','avc')):
             return None
+        try:
+            from ingest import hub
+            if not hub.light_available():
+                self.log('system','المصدر يحتاج ترميز لكن خانات CPU ممتلئة — نترك هذا المرشّح')
+                return None
+        except Exception:
+            pass
         mode=os.getenv('YOUTUBE_CODEC_FALLBACK_MODE','matchgop').strip().lower()
         if mode not in ('fixed1080','fixed720','matchgop'):mode='matchgop'
         self.sticky_mode=mode
@@ -299,10 +317,58 @@ class Sender:
         if not probe:return None
         try:return probe(candidate)
         except Exception:return None
+    def lock_gold(self, candidate=None, w=0, h=0):
+        """Pin the YouTube output size to the first picture the player already latched.
+
+        A later TikTok PK/layout hop must pad into this canvas. Changing width/height on
+        an already-open live event is exactly the flash that only a YouTube-app restart
+        clears for existing viewers.
+        """
+        if int(getattr(self, '_gop_w', 0) or 0) >= 16:
+            return (self._gop_w, self._gop_h)
+        if candidate and not (w and h):
+            try:
+                w = int(candidate.get('width') or 0)
+                h = int(candidate.get('height') or 0)
+            except (TypeError, ValueError):
+                w = h = 0
+        try:
+            w, h = int(w or 0), int(h or 0)
+        except (TypeError, ValueError):
+            w = h = 0
+        w, h = w - w % 2, h - h % 2
+        if w >= 16 and h >= 16:
+            w, h = self.youtube_safe_size(w, h)
+            self._gop_w, self._gop_h = w, h
+        return (int(getattr(self, '_gop_w', 0) or 0), int(getattr(self, '_gop_h', 0) or 0))
+
+    @staticmethod
+    def youtube_safe_size(w, h):
+        """Map 720-class sizes to a YouTube-healthy 720×1280 canvas.
+
+        720×1440 is 720-class (~1 Mbps) but YouTube treats height 1440 as 1440p
+        and then reports videoIngestionStarved (measured a3dam_111). 640×1280
+        copy/matchgop was Studio black. True 1080 (short side ≥1080) is kept.
+        """
+        try:
+            w, h = int(w or 0), int(h or 0)
+        except (TypeError, ValueError):
+            return 0, 0
+        if w < 16 or h < 16:
+            return w, h
+        short, long_ = min(w, h), max(w, h)
+        portrait = h >= w
+        if short <= 720 and long_ >= 1280:
+            return (720, 1280) if portrait else (1280, 720)
+        return w - w % 2, h - h % 2
+
     @staticmethod
     def canvas(width,height):
-        return ('scale=w=%d:h=%d:force_original_aspect_ratio=decrease:flags=lanczos,'
-                'pad=%d:%d:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,format=yuv420p'%(width,height,width,height))
+        # eval=frame: when TikTok hops size mid-session the filter keeps the *output*
+        # WxH (and therefore the x264 SPS) unchanged. Default eval=init would reinit
+        # the encoder → new SPS → YouTube app flash until reopen.
+        return ('scale=w=%d:h=%d:force_original_aspect_ratio=decrease:flags=lanczos:eval=frame,'
+                'pad=%d:%d:(ow-iw)/2:(oh-ih)/2:color=black:eval=frame,setsar=1,format=yuv420p'%(width,height,width,height))
     def input_args(self,candidate):
         """How FFmpeg *reads* the source — two transports, one sender.
 
@@ -402,7 +468,7 @@ class Sender:
                    # keyframe instead of waiting for the source's own GOP, which is what made
                    # people leave the YouTube app and come back to get a picture again.
                    '-force_key_frames','expr:gte(t,n_forced*2)',
-                   '-g',os.getenv('YOUTUBE_GOP','60'),'-keyint_min','30','-sc_threshold','0',
+                   '-g',os.getenv('YOUTUBE_GOP','60'),'-keyint_min','30','-sc_threshold','0','-bf','0',
                    '-x264-params','open-gop=0:scenecut=0:keyint=%s:min-keyint=30'%os.getenv('YOUTUBE_GOP','60'),
                    '-pix_fmt','yuv420p','-fps_mode','cfr',
                    '-colorspace','bt709','-color_primaries','bt709','-color_trc','bt709']
@@ -763,7 +829,16 @@ class Sender:
         الإشراف في `sender_loop` التي تُعيد رصد LIVE وتبني جلسة جديدة من الصفر.
         """
         self.current_candidate = candidate
+        self.lock_gold(candidate)
         if self.hevc_payload(candidate) and self.sticky_mode not in ('matchgop','fixed720','fixed1080'):
+            ok=True
+            try:
+                from ingest import hub
+                ok=hub.light_available()
+            except Exception:
+                ok=True
+            if not ok:
+                raise RelayStartError('HEVC يحتاج ترميز وخيارات CPU ممتلئة')
             self.sticky_mode='matchgop'
             self.sticky_since=time.monotonic()
             self._recovering_copy=False
