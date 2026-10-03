@@ -182,7 +182,9 @@ async function refresh(){
     $('mon').textContent=s0.monitor_running?'يعمل':'متوقف';
     $('nacc').textContent=String(tasks.length);
     $('nrel').textContent=String(s0.active_relays||evs.length||0)+' / '+(s0.max_concurrent_relays||'?');
-    $('ncpu').textContent=(s0.load1!=null?('load '+s0.load1+' / '+ (s0.cpus||'?')+' CPU'):'—');
+    $('ncpu').textContent=(s0.cpu_pct_of_quota!=null
+        ? (s0.cpu_pct_of_quota+'% من '+(s0.quota_cpus||'?')+' vCPU')
+        : (s0.load1!=null?('load '+s0.load1):'—'));
     $('nram').textContent=(s0.mem_avail_mb!=null?(s0.mem_avail_mb+' MB متاح / '+s0.mem_total_mb+' MB'):'—');
     $('lasterr').textContent=lastErr;
     $('sysbadge').textContent=s0.monitor_running?'Monitor · ON':'Monitor · OFF';
