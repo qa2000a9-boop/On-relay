@@ -268,7 +268,7 @@ def _pack(sessionid, pairs, source, user):
 
 
 def headers(user=None, extra=None):
-    """Headers for any tiktok.com / webcast.tiktok.com / CDN pull request."""
+    """Build first-party TikTok headers; never forward this Cookie to a media CDN host."""
     result = {'Referer': 'https://www.tiktok.com/'}
     sess = session_for(user)
     if sess['cookie']:

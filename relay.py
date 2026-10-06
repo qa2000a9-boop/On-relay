@@ -1,8 +1,27 @@
 """One FFmpeg push per live session. Multiple senders run concurrently, one per YouTube event."""
 import fcntl, os, queue, re, select, threading, time, subprocess
 from collections import deque
+from urllib.parse import urlparse
 from curl_cffi import requests
 from flv_bridge import FLVBridge, FormatChanged
+
+
+def source_http_headers(url, user=None, headers_for=None):
+    """Headers for a signed media URL without leaking TikTok login cookies to a CDN.
+
+    Browsers do not send a tiktok.com session cookie to tiktokcdn-us.com/byteoversea
+    hosts. The relay used to do so manually, which exposed the cookie cross-domain and
+    could also change how a CDN edge handles an otherwise-public signed media URL.
+    Only a real tiktok.com host may receive the account headers; signed CDN URLs get the
+    Referer alone.
+    """
+    out={'Referer':'https://www.tiktok.com/'}
+    try:host=(urlparse(str(url or '')).hostname or '').lower().rstrip('.')
+    except Exception:host=''
+    if host=='tiktok.com' or host.endswith('.tiktok.com'):
+        extra=(headers_for or (lambda _u:{}))(user) or {}
+        out.update({str(k):str(v) for k,v in extra.items() if v and str(k).lower()!='host'})
+    return out
 
 # أخطاء FFmpeg ← وصف عربي. قائمة واحدة على مستوى الوحدة حتى تُختبر على سطور FFmpeg حقيقية
 # بدل أن تُدفن في إغلاق داخل send(): الإغلاق هو ما أخفى أن كلمة المفتاح كُتبت بالخطأ.
@@ -397,8 +416,9 @@ class Sender:
         return {'stdin':subprocess.PIPE,'input':['-rw_timeout','20000000',
             '-fflags','+genpts','-i','pipe:0']}
     def headers_blob(self,candidate):
-        """FFmpeg wants CRLF-terminated headers as one blob; our token store yields a dict."""
-        items=self.headers_for(candidate.get('user')) if candidate else {}
+        """FFmpeg HTTP headers, applying the same cross-domain cookie boundary as FLV."""
+        c=candidate or {}
+        items=source_http_headers(c.get('url'),c.get('user'),self.headers_for)
         return ''.join('%s: %s\r\n'%(k,v) for k,v in items.items() if v)
     @staticmethod
     def codec_unusable(candidate):
@@ -720,7 +740,7 @@ class Sender:
                 return None
             try:
                 new_resp = requests.get(cand['url'],
-                                         headers={'Referer': 'https://www.tiktok.com/', **self.headers_for(user)},
+                                         headers=source_http_headers(cand.get('url'),user,self.headers_for),
                                          impersonate='chrome', stream=True,
                                          timeout=(5, min(8, read_timeout or 8)))
                 new_resp.raise_for_status()
@@ -872,7 +892,7 @@ class Sender:
                 p = subprocess.Popen(args, stdin=None, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             else:
                 response = requests.get(candidate['url'],
-                                         headers={'Referer': 'https://www.tiktok.com/', **self.headers_for(user)},
+                                         headers=source_http_headers(candidate.get('url'),user,self.headers_for),
                                          impersonate='chrome', stream=True,
                                          timeout=(10, read_timeout))
                 response.raise_for_status()

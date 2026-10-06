@@ -7,7 +7,7 @@ from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 from urllib.parse import urlparse
 from curl_cffi import requests
-from relay import RelayStartError, Sender, SourceStalled
+from relay import RelayStartError, Sender, SourceStalled, source_http_headers
 from flv_bridge import FormatChanged
 import inspect
 
@@ -1071,7 +1071,7 @@ class ManagedYouTube:
         media=(candidate or {}).get('media') or 'flv'
         want=self._source_magic(media);got=bytearray()
         r=requests.get(candidate['url'],impersonate='chrome',
-            headers={'Referer':'https://www.tiktok.com/',**self.headers_for(user)},stream=True,timeout=20)
+            headers=source_http_headers(candidate.get('url'),user,self.headers_for),stream=True,timeout=20)
         try:
             r.raise_for_status()
             for chunk in r.iter_content():
@@ -1093,8 +1093,7 @@ class ManagedYouTube:
             # Local paths reject HTTP-only options, exactly like FFmpeg does.
             args+=['-reconnect','1','-rw_timeout','10000000']
             hdr=''.join('%s: %s\r\n'%(k,v) for k,v in
-                {'Referer':'https://www.tiktok.com/',
-                 **self.headers_for((candidate or {}).get('user'))}.items() if v)
+                source_http_headers(url,(candidate or {}).get('user'),self.headers_for).items() if v)
             if hdr:args+=['-headers',hdr]
         try:
             r=subprocess.run(args+['-i',url],capture_output=True,text=True,timeout=45)

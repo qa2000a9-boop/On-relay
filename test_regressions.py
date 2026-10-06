@@ -22,7 +22,29 @@ for ident in ('login-panel','admin-password','accounts-panel','youtube-panel','s
 check('dashboard API sends the in-page Basic credential', 'headers.Authorization=authHeader' in html)
 
 from youtube_manager import ManagedYouTube
+from relay import Sender, source_http_headers
 from ingest import hub
+
+# Login cookies belong to tiktok.com. Signed media CDN hosts must receive the public Referer
+# only; manually forwarding sessionid cross-domain both leaks it and can upset CDN edges.
+header_calls=[]
+def account_headers(user):
+    header_calls.append(user)
+    return {'Cookie':'sessionid=secret; sid_tt=secret','X-Account':'private','Host':'wrong.example'}
+cdn=source_http_headers('https://pull-flv-l1-va01.tiktokcdn-us.com/stage/stream.flv',
+                        'alice',account_headers)
+check('signed CDN gets Referer but no account cookie',
+      cdn=={'Referer':'https://www.tiktok.com/'} and header_calls==[],str(cdn))
+tiktok=source_http_headers('https://www.tiktok.com/@alice/live','alice',account_headers)
+check('real tiktok.com host retains its account cookie',
+      tiktok.get('Cookie','').startswith('sessionid=') and tiktok.get('X-Account')=='private',str(tiktok))
+check('caller cannot override the HTTP Host header', 'Host' not in tiktok,str(tiktok))
+evil=source_http_headers('https://tiktok.com.attacker.example/stream.flv','alice',account_headers)
+check('lookalike hostname cannot receive TikTok credentials', 'Cookie' not in evil,str(evil))
+hls_blob=Sender('/bin/true',lambda *a:None,account_headers).headers_blob(
+    {'url':'https://pull.example/stream.m3u8','user':'alice'})
+check('FFmpeg HLS headers enforce the same CDN cookie boundary',
+      'Referer: https://www.tiktok.com/\r\n' in hls_blob and 'sessionid' not in hls_blob,hls_blob)
 
 # The manager's normal sleep lands on every full scan. The old `if/else` therefore never
 # called restart_dead_senders() for a live supervisor whose FFmpeg child was gone.
