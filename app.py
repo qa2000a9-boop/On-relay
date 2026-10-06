@@ -123,7 +123,12 @@ def log(user,msg):
     # Container logs used to contain only 5-second dashboard access lines, so a production
     # noData incident had no diagnostic trace.  Emit the already operator-facing event stream,
     # with a final defensive redaction for URLs and credential-shaped query fields.
-    if str(os.getenv('LOG_EVENTS_STDOUT','1')).lower() not in ('0','false','off','no'):
+    stdout_mode=str(os.getenv('LOG_EVENTS_STDOUT','important')).strip().lower()
+    important=any(tag in text for tag in ('[WATCHDOG]','[RESTART]','[CLEANUP]','[OFFLINE]','[WARN]')) or \
+              any(word in text.lower() for word in ('error','failed','stalled','dead','died','quota','traceback')) or \
+              any(word in text for word in ('فشل','تعذر','رفض','مات','انتهت مهلة')) or \
+              ('[RELAY]' in text and any(word in text for word in (' starting','بدء FFmpeg',' stopping')))
+    if stdout_mode not in ('0','false','off','no') and (stdout_mode in ('1','all','true','on','yes') or important):
         safe=re.sub(r'\b(?:rtmps?|rtsp|https?)://\S+','«رابط-مخفي»',text)
         safe=re.sub(r'(?i)(sessionid|token|key|auth)\s*[=:]\s*[^\s;&]+',r'\1=«مخفي»',safe)
         print('[EVENT] @%s %s'%(str(user or 'system')[:48],safe[:700]),flush=True)
