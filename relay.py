@@ -127,6 +127,7 @@ class Sender:
         self.last_diagnostics=[] # آخر الأوصاف العربية المصنَّفة، تُعرض في اللوحة كما في السجل
         self.last_source_gap=0.0    # صمت المصدر لحظة التفكيك: يفصل جوع المصدر عن رفض الوجهة
         self.last_failure_side=''   # 'source' or 'output'; stderr/backpressure outranks an aged meter
+        self.active_mode=''         # exact FFmpeg mode, safe to expose in operational logs/state
         # Timestamps of source resolution changes seen by this sender (anti-flap window).
         self.flap=deque()
         # Once the source proved to flap, stay on a constant canvas for the rest of the
@@ -472,6 +473,7 @@ class Sender:
     def command(self,destination,candidate=None):
         # إعلان Enhanced-RTMP يُقاس على الترميز المدفوع فعلًا؛ ملفات الاختبار المحلية لا بروتوكول لها.
         mode=self.send_mode()
+        self.active_mode=mode
         network=destination.startswith(('rtmp://','rtmps://'))
         enhanced=self.enhanced_advertisement(mode,candidate) if network else []
         if mode=='copy':
@@ -924,9 +926,9 @@ class Sender:
             sess['spawned_at'] = time.monotonic()
             with self.lock:
                 self.process = p
-            self.log(user, '[RELAY] بدء FFmpeg ← %s (%s)' % (candidate['label'],
+            self.log(user, '[RELAY] بدء FFmpeg ← %s (%s؛ mode=%s)' % (candidate['label'],
                      'إعلان Enhanced-RTMP: hvc1' if '-rtmp_enhanced_codecs' in ' '.join(args)
-                     else 'FLV تقليدي: لا إعلان hvc1'))   # لا إعادة ترميز في هذا الوضع: انقطاع copy لا يترك عملية ورائها
+                     else 'FLV تقليدي: لا إعلان hvc1', self.active_mode or 'unknown'))   # لا إعادة ترميز في هذا الوضع: انقطاع copy لا يترك عملية ورائها
 
             def read_errors():
                 # يصنّف أخطاء FFmpeg المختارة؛ لا يُسرّب stderr خامًا ولا روابط البث — الذيل
