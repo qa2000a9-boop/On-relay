@@ -388,10 +388,11 @@ yt.journal.change(lambda d: d['events'].pop('bob:1', None))
 df=(ROOT/'Dockerfile').read_text()
 check('Dockerfile stall default 12', 'SOURCE_STALL_TIMEOUT=12' in df and 'YOUTUBE_SOURCE_STALL_SECONDS=12' in df)
 check('Dockerfile concurrent cap 4', 'MAX_CONCURRENT_RELAYS=4' in df and 'YOUTUBE_MAX_EVENTS=4' in df)
-check('Dockerfile forces both measured accounts through matchgop within the measured CPU cap',
+check('Dockerfile forces both measured accounts through matchgop with the headroom preset',
       'YOUTUBE_LIGHT_MAX=2' in df and
       'YOUTUBE_FORCE_TRANSCODE_USERS=ahmadbarbooka22,strongarmor' in df and
-      'YOUTUBE_FORCE_TRANSCODE_MODE=matchgop' in df)
+      'YOUTUBE_FORCE_TRANSCODE_MODE=matchgop' in df and
+      'YOUTUBE_X264_PRESET=superfast' in df)
 mgr_src=(ROOT/'youtube_manager.py').read_text()
 check('run_manager calls restart_dead_senders', 'restart_dead_senders' in mgr_src.split('def run_manager')[1])
 pump=(ROOT/'relay.py').read_text()
