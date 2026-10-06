@@ -392,7 +392,7 @@ check('Dockerfile forces both measured accounts through matchgop with the headro
       'YOUTUBE_LIGHT_MAX=2' in df and
       'YOUTUBE_FORCE_TRANSCODE_USERS=ahmadbarbooka22,strongarmor' in df and
       'YOUTUBE_FORCE_TRANSCODE_MODE=matchgop' in df and
-      'YOUTUBE_X264_PRESET=superfast' in df)
+      'YOUTUBE_X264_PRESET=ultrafast' in df)
 mgr_src=(ROOT/'youtube_manager.py').read_text()
 check('run_manager calls restart_dead_senders', 'restart_dead_senders' in mgr_src.split('def run_manager')[1])
 pump=(ROOT/'relay.py').read_text()

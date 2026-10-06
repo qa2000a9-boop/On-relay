@@ -6,7 +6,7 @@ import os, threading, time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-APP_VERSION = 'relay-v2.17-headroom'
+APP_VERSION = 'relay-v2.18-headroom'
 
 
 def env_rtmp_destination():
@@ -49,9 +49,10 @@ def max_concurrent_relays():
 def light_max():
     """How many x264 transcodes cpu-basic can carry. Copy does not count.
 
-    Measured: two true-CBR veryfast 720 publishers saturated cpu-basic (99%
-    median), so the image uses superfast for headroom. A third transcode is
-    not a pass. Default 2. Copy slots are separate
+    Measured: two true-CBR veryfast publishers saturated cpu-basic; superfast
+    still reached 99-100% p95 and YouTube reported starvation. The image uses
+    ultrafast for headroom. A third transcode is not a pass. Default 2. Copy
+    slots are separate
     (MAX_CONCURRENT_RELAYS) so four H264 copies can run while at most two
     HEVC/PK streams re-encode.
     """
