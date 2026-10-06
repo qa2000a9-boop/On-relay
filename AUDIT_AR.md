@@ -125,7 +125,7 @@
 
 1. H.264/FLV صالح ومستقر → `copy` بلا x264.
 2. HEVC أو تبدل مقاس/PK أو تشخيص YouTube مثل `gopSizeLong/noData` → `matchgop` عند الحاجة.
-3. `YOUTUBE_LIGHT_MAX=1` → تحويل x264 واحد فقط على CPU Basic؛ لا يسمح لعدة تحويلات باستهلاك النواتين.
+3. `YOUTUBE_LIGHT_MAX=2` → تحويلان x264 كحد أقصى للحسابين المقاسين؛ الاختبار الحقيقي كان 1.67–1.85 من حصتي CPU، ولا يسمح بتحويل ثالث.
 4. `MAX_CONCURRENT_RELAYS=4` و`YOUTUBE_MAX_EVENTS=4` → أربعة ناشرين كحد أعلى، مع افتراض أن أغلبهم copy.
 5. إذا استمر CPU فوق 85% ثلاث دقائق أو كثرت مصادر HEVC، خفض الحدين إلى 2 بدل خفض الجودة عشوائيًا.
 
@@ -161,8 +161,8 @@
 |---|---:|---|
 | `MAX_CONCURRENT_RELAYS` | `4` | يمنع عدد عمليات غير محدود |
 | `YOUTUBE_MAX_EVENTS` | `4` | يطابق سقف الناشرين |
-| `YOUTUBE_LIGHT_MAX` | `1` | يسمح بتحويل موثوق واحد على CPU Basic ولا يخنق بقية copy |
-| `YOUTUBE_FORCE_TRANSCODE_USERS` | `ahmadbarbooka22` | المصدر الذي أثبتت الأحداث أن COPY له يدخل دورات رفض خرج |
+| `YOUTUBE_LIGHT_MAX` | `2` | يسمح بتحويل الحسابين المقاسين (1.67–1.85 CPU سابقًا) ويمنع تحويلًا ثالثًا |
+| `YOUTUBE_FORCE_TRANSCODE_USERS` | `ahmadbarbooka22,strongarmor` | كلاهما أظهر رفض خرج بعد copy؛ التثبيت من أول إطار يمنع دورات التجربة أمام المشاهد |
 | `YOUTUBE_FORCE_TRANSCODE_MODE` | `matchgop` | H.264/AAC/GOP ثابت مع إبقاء مقاس هذا الحدث مقفولًا |
 | `YOUTUBE_DAILY_BUDGET` | اترك القيمة الحالية المدروسة | منع استنزاف API |
 

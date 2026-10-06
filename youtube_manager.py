@@ -969,7 +969,7 @@ class ManagedYouTube:
                         restart_at=time.monotonic();sent=True;break
                     except Exception as e:
                         self.log(user,'تعثر إرسال الفيديو؛ نفس الحدث سيُستخدم — '+self.safe_error(e)[:160])
-                    if sent:break
+                    if sent or getattr(sender,'last_failure_side','') == 'output':break
                 self._note_early_exit(user, sender, time.monotonic() - session_started)
                 if stalled:
                     # المصدر صامت الآن: دورة قصيرة ثم رصد جديد، لا نقر متواصل على CDN ميت.
@@ -984,7 +984,8 @@ class ManagedYouTube:
             # Skip the idle wait right after a resolution change; otherwise keep polling.
             if restart_at and time.monotonic()-restart_at<30:restart_at=0.0;continue
             gap=float(getattr(sender,'last_source_gap',0) or 0)
-            wait=0.5 if gap>=8 else self._backoff(user)
+            output_side=getattr(sender,'last_failure_side','') == 'output'
+            wait=0.5 if gap>=8 and not output_side else self._backoff(user)
             if stop.wait(wait):return
     def mark_stream_stable(self, user):
         """الحافة تقبل التدفق: تُرمى نافذة العقاب وملاحظتها وعدّادها. تُستدعى من المرسل عند أول
