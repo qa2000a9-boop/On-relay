@@ -78,6 +78,19 @@ def classify_ffmpeg_error(text):
     return None
 
 
+def ffmpeg_output_failure(text):
+    """True only for stderr evidence that FFmpeg's publishing side failed.
+
+    This distinction matters: once RTMPS stops consuming, FFmpeg stops reading stdin and
+    the source meter ages too. Calling that a TikTok stall creates a reconnect storm and
+    never refreshes the YouTube destination or normalizes the feed.
+    """
+    low=(text or '').lower()
+    return any(x in low for x in (
+        'error opening output', 'error writing', 'broken pipe', 'netstream.publish',
+        'publish stream', 'server error, publish', '[out#'))
+
+
 def redact_stderr(text):
     """يُبقي سبب الخطأ ويخفي كل ما لا يجوز قراءته في سجل عام: الروابط والمفاتيح والرموز."""
     t = re.sub(r'\b(?:rtmps?|rtsp|srt|https?)://\S+', '«رابط-مخفي»', text or '')
@@ -113,6 +126,7 @@ class Sender:
         self.on_stable=None      # مستقبِل المدير: أول ≥25 ث مُسلَّمة = العقاب انتهى
         self.last_diagnostics=[] # آخر الأوصاف العربية المصنَّفة، تُعرض في اللوحة كما في السجل
         self.last_source_gap=0.0    # صمت المصدر لحظة التفكيك: يفصل جوع المصدر عن رفض الوجهة
+        self.last_failure_side=''   # 'source' or 'output'; stderr/backpressure outranks an aged meter
         # Timestamps of source resolution changes seen by this sender (anti-flap window).
         self.flap=deque()
         # Once the source proved to flap, stay on a constant canvas for the rest of the
@@ -691,17 +705,24 @@ class Sender:
                 buf = bridge.feed(chunk)
                 if not buf:
                     continue
-                if stall_limit:
-                    self._write_deadline(p.stdin, buf, sess['last'] + stall_limit)
-                else:
-                    view = memoryview(buf)
-                    while view and not stop.is_set() and not sess['force_stop']:
-                        n = p.stdin.write(view)
-                        if not n:
-                            raise BrokenPipeError()
-                        view = view[n:]
+                sess['writing'] = True
+                try:
+                    if stall_limit:
+                        self._write_deadline(p.stdin, buf, sess['last'] + stall_limit)
+                    else:
+                        view = memoryview(buf)
+                        while view and not stop.is_set() and not sess['force_stop']:
+                            n = p.stdin.write(view)
+                            if not n:
+                                raise BrokenPipeError()
+                            view = view[n:]
+                finally:
+                    sess['writing'] = False
             except SourceStalled as e:
-                # الانسداد توقفُ مصدر مثلُه تمامًا: نسمّيه ونخرج ليقوم الحارس بالترتيب.
+                # A full stdin pipe means FFmpeg stopped consuming because its demux/output side
+                # is stuck. It is not evidence that TikTok stopped sending this chunk.
+                self.last_failure_side = 'output'
+                sess['output_failure'] = True
                 sess['error'] = str(e)
                 return
             except (BrokenPipeError, OSError, ValueError):
@@ -834,7 +855,7 @@ class Sender:
         self.last_source_gap = round(max(0.0, time.monotonic() - sess['last']), 1) \
             if (sess.get('src_metered') and sess.get('last')) else 0.0
         self.set(status='', stalled=bool(sess.get('stall_reason') or sess.get('error')), note=reason,
-                 source_gap=self.last_source_gap,
+                 source_gap=self.last_source_gap, failure_side=self.last_failure_side,
                  ffmpeg_errors=list(self.last_errors),
                  ffmpeg_diagnostics=list(self.last_diagnostics)[-3:])
         codes = [c for c in codes if c]
@@ -849,6 +870,7 @@ class Sender:
         الإشراف في `sender_loop` التي تُعيد رصد LIVE وتبني جلسة جديدة من الصفر.
         """
         self.current_candidate = candidate
+        self.last_failure_side = ''
         self.lock_gold(candidate)
         if self.hevc_payload(candidate) and self.sticky_mode not in ('matchgop','fixed720','fixed1080'):
             ok=True
@@ -878,7 +900,7 @@ class Sender:
                 'src_metered': False,
                 'force_stop': False, 'timeouts': 0, 'orphan': False, 'stable_notified': False, 'max_seconds': max_seconds,
                 'stall_reason': '', 'spawned': False, 'spawn_error': '',
-                'ff_last': time.monotonic()}
+                'writing': False, 'output_failure': False, 'ff_last': time.monotonic()}
         self.set(status='الاتصال بيوتيوب', source=candidate['label'], output_seconds=0,
                  last_output_at=None, stalled=False, last_source_at=sess['last'], source_bytes=0)
         with self.lock:
@@ -912,6 +934,9 @@ class Sender:
                 try:
                     for line in iter(p.stderr.readline, b''):
                         text = line.decode('utf-8', 'replace')
+                        if ffmpeg_output_failure(text):
+                            sess['output_failure'] = True
+                            self.last_failure_side = 'output'
                         label = classify_ffmpeg_error(text)
                         if label and label not in diagnostics:
                             diagnostics.append(label)
@@ -992,18 +1017,26 @@ class Sender:
                         self.sticky_mode=None
                         self.sticky_since=0.0
                         self._recovering_copy=False
-                if stall_limit and now - _fresh > 3 and not sess.get('swapping') and not sess.get('swap_source'):
+                if (stall_limit and now - _fresh > 3 and not sess.get('swapping')
+                        and not sess.get('swap_source') and not sess.get('writing')
+                        and not sess.get('output_failure')):
                     attached = self._try_reattach(user, p, bridge, sess, stop, refresh,
                                                   read_timeout, retries, response, pump)
                     if attached:
                         response, pump = attached
                         continue
                 if stall_limit and now - _fresh > stall_limit and (not sess.get('swapping') or swap_for > stall_limit):
-                    attached = self._try_reattach(user, p, bridge, sess, stop, refresh,
-                                                  read_timeout, retries, response, pump)
-                    if attached:
-                        response, pump = attached
-                        continue
+                    # A full stdin pipe proves the source delivered a chunk but FFmpeg stopped
+                    # consuming it. Reopening TikTok cannot repair a blocked RTMPS output.
+                    if sess.get('writing') or sess.get('output_failure'):
+                        self.last_failure_side = 'output'
+                        sess['output_failure'] = True
+                    else:
+                        attached = self._try_reattach(user, p, bridge, sess, stop, refresh,
+                                                      read_timeout, retries, response, pump)
+                        if attached:
+                            response, pump = attached
+                            continue
                     # نُفيق الخيط أولًا (قد يكون محبوسًا في write على أنبوب ممتلئ)، ثم نرفع:
                     # إغلاق stdin يجعل FFmpeg يرى EOF ويتوقف بلطف بدل SIGKILL.
                     sess['force_stop'] = True
@@ -1012,6 +1045,10 @@ class Sender:
                             p.stdin.close()
                         except (OSError, ValueError):
                             pass
+                    if sess.get('output_failure'):
+                        raise SourceStalled('توقف FFmpeg عن استهلاك المصدر لأن خرج RTMPS عالق منذ %.0f ث'
+                                            % (now - _fresh))
+                    self.last_failure_side = 'source'
                     raise SourceStalled('انقطع تدفق المصدر منذ %.0f ث (FFmpeg ما زال حيًا، '
                                         'ويوتيوب يبقى على آخر ثانية وصلته)' % (now - _fresh))
                 rc = p.poll()
@@ -1056,7 +1093,10 @@ class Sender:
             raise
         except SourceStalled as e:
             sess['stall_reason'] = str(e)
-            self.log(user, '[WATCHDOG] توقف المصدر: %s' % e)
+            if not self.last_failure_side:
+                self.last_failure_side = 'source'
+            tag = 'خرج الإرسال' if self.last_failure_side == 'output' else 'المصدر'
+            self.log(user, '[WATCHDOG] توقف %s: %s' % (tag, e))
             raise
         finally:
             done.set()

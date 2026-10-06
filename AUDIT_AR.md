@@ -1,6 +1,6 @@
 # تقرير تدقيق وإصلاح Space `Reoo88/On`
 
-**التاريخ:** 2026-10-06 — **النسخة المدققة قبل الإصلاح:** `9f1a134` — **النسخة الجديدة:** `relay-v2.14-watchdog-auth`
+**التاريخ:** 2026-10-06 — **النسخة المدققة قبل الإصلاح:** `9f1a134` — **النسخة الجديدة:** `relay-v2.15-output-aware`
 
 > هذا تقرير تقني وتشغيلي، وليس وعدًا بمنع كل عطل مستقبلي. TikTok وYouTube وHugging Face خدمات خارجية تتغير دون تحكم المشروع؛ الهدف هو منع الأعطال المعروفة، كشف الأعطال الجديدة بسرعة، والتعافي الآمن دون إنشاء أحداث مكررة.
 
@@ -104,6 +104,21 @@
 - السياسة نفسها مطبقة على فتح FLV الأول، وإعادة إرفاق المصدر، وHLS/FFmpeg، وفحوص المدير و`ffprobe`.
 - أسماء شبيهة مثل `tiktok.com.attacker.example` لا تتجاوز فحص حدود النطاق، ولا يسمح للمصدر بفرض ترويسة `Host`.
 
+### 3.8 فصل عطل المصدر عن انسداد خرج YouTube
+
+بعد نشر `6536328` تحسن `@strongarmor` إلى **540.6 ثانية** متصلة على الأقل بعد التعافي، لكن `@ahmadbarbooka22` عمل **300 ثانية** ثم عاد إلى دورات 10–13 ثانية. أظهر stderr الحقيقي السطر `Error opening output files: End of file`. وفي المقابل سلّم أول FLV للحسابين بيانات متصلة 90 ثانية في اختبارات مستقلة متكررة، ومنها HTTP/1.1. هذا الدليل غيّر التشخيص: عندما يتعطل فتح/كتابة RTMPS يتوقف FFmpeg عن قراءة `stdin`، فيمتلئ الأنبوب ويكبر عمر عداد المصدر **كنتيجة**؛ الاعتماد على العمر وحده كان يتهم TikTok خطأً، يقفز إلى HLS غير صالح، ولا يصل إلى علاج جهة YouTube.
+
+الإصلاح النهائي يتبع تسلسلًا محدودًا بدل إعادة التشغيل العمياء:
+
+1. يميز stderr وانسداد أنبوب FFmpeg عطل **output** عن صمت **source**.
+2. لا يمسح روابط TikTok ولا ينتقل إلى HLS إذا كان الدليل من خرج RTMPS.
+3. عند أول رفض خرج مؤكد يعيد قراءة عنوان الاستقبال والمفتاح الحاليين من YouTube API.
+4. عند الرفض الثاني، ومع ثبوت وصول بايتات المصدر، يحوّل ذلك المذيع وحده إلى `matchgop`: H.264/AAC، كانفس ثابت، CFR، GOP مغلق وIDR كل ثانيتين؛ وهي صيغة YouTube الموثقة بدل تكرار `copy` الذي ترفضه الحافة.
+5. يمكن فرض هذا الوضع منذ أول إطار لحساب معروف الحساسية عبر `YOUTUBE_FORCE_TRANSCODE_USERS`، مع احترام `YOUTUBE_LIGHT_MAX` حتى لا يتحول علاج مذيع إلى اختناق كل المذيعين.
+6. عولج أيضًا شكل TikTok الحالي الذي يعيد `hls_pull_url` كسلسلة واحدة؛ كان استدعاء `.items()` عليها يسقط fallback كله.
+
+هذه السياسة لا تدّعي منع انقطاع TikTok/YouTube/Hugging Face الخارجي بنسبة مطلقة، لكنها تمنع نمط الانقطاع الداخلي المقاس: إعادة `copy` كل 10 ثوانٍ مع تشخيص الطرف الخطأ.
+
 ## 4. سياسة أقل ترميز ممكن
 
 السياسة الصحيحة ليست «منع الترميز دائمًا»، بل:
@@ -118,12 +133,12 @@
 
 ## 5. اختبارات حقيقية ومحاكاة واقعية
 
-نفذ `verify.sh` بعد الإصلاح النهائي، والنتيجة **280/280** فحصًا ناجحًا:
+نفذ `verify.sh` بعد الإصلاح النهائي، والنتيجة **286/286** فحصًا ناجحًا:
 
 - فحص بنيوي واحد يؤكد غياب التسجيل وواجهة تنزيل الفيديو.
 - 25 فحص تزامن وعزل حسابات.
-- 23 regression للدخول، الخصوصية، صلاحيات التوكن، وجدولة watchdog وحدود كوكي CDN.
-- 80 فحص relay/API/UI.
+- 28 regression للدخول والخصوصية وحدود الكوكي وفصل عطل RTMPS عن جوع المصدر والتحويل المستهدف.
+- 81 فحص relay/API/UI، منها قبول شكل HLS النصي الحالي من TikTok.
 - 40 فحص completion، منها FFmpeg حقيقي ومقارنة مهلات الصمت 12/30/45 ثانية.
 - 35 فحص watchdog بشبكة HTTP محلية وFFmpeg حقيقي، بما في ذلك الصمت، الإغلاق، cleanup، وعدم تسريب الروابط.
 - 76 فحص lifecycle، منها source stall → cleanup → re-observe → session جديدة، استئناف حدث YouTube نفسه، حدود التزامن، 403، offline، HLS fallback، وعدم تراكم العمليات.
@@ -146,6 +161,9 @@
 |---|---:|---|
 | `MAX_CONCURRENT_RELAYS` | `4` | يمنع عدد عمليات غير محدود |
 | `YOUTUBE_MAX_EVENTS` | `4` | يطابق سقف الناشرين |
+| `YOUTUBE_LIGHT_MAX` | `1` | يسمح بتحويل موثوق واحد على CPU Basic ولا يخنق بقية copy |
+| `YOUTUBE_FORCE_TRANSCODE_USERS` | `ahmadbarbooka22` | المصدر الذي أثبتت الأحداث أن COPY له يدخل دورات رفض خرج |
+| `YOUTUBE_FORCE_TRANSCODE_MODE` | `matchgop` | H.264/AAC/GOP ثابت مع إبقاء مقاس هذا الحدث مقفولًا |
 | `YOUTUBE_DAILY_BUDGET` | اترك القيمة الحالية المدروسة | منع استنزاف API |
 
 القيمة `0` تعني بلا سقف وتتقدم على Dockerfile؛ لذلك يجب ألا تبقى في Settings حتى لو كان Dockerfile يقول 4.
@@ -207,6 +225,8 @@
 - [تجربة مطورين: مشاكل iframe/خصوصية المتصفح مع مصادقة Spaces](https://discuss.huggingface.co/t/persistent-404-on-docker-space-app-port-routing-seems-to-be-ignored-user-josejar/159665)
 - [YouTube LiveStreams: streamStatus وhealthStatus وnoData](https://developers.google.com/youtube/v3/live/docs/liveStreams)
 - [YouTube: أنواع مشاكل الصحة مثل gopSizeLong وvideoIngestionStarved وvideoCodec](https://developers.google.com/youtube/v3/live/docs/liveStreams/health_status_messages)
+- [YouTube Help: RTMPS، CBR، H.264/AAC، وkeyframe كل ثانيتين وبحد أقصى 4](https://support.google.com/youtube/answer/2853702?hl=en)
+- [تجارب مشغلي OBS: RTMP WriteN/قطع YouTube بعد دقائق ثم reconnect](https://obsproject.com/forum/threads/rtmp-errors-streaming-to-youtube.135130/)
 - [YouTube: دورة البث وشرط streamStatus=active قبل transition](https://developers.google.com/youtube/v3/live/life-of-a-broadcast)
 - [YouTube: أخطاء transition وحدود البث المتزامن](https://developers.google.com/youtube/v3/live/docs/liveBroadcasts/transition)
 - [FFmpeg Protocols: rw_timeout وإعادة اتصال HTTP وRTMPS](https://ffmpeg.org/ffmpeg-protocols.html)

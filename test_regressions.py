@@ -22,7 +22,7 @@ for ident in ('login-panel','admin-password','accounts-panel','youtube-panel','s
 check('dashboard API sends the in-page Basic credential', 'headers.Authorization=authHeader' in html)
 
 from youtube_manager import ManagedYouTube
-from relay import Sender, source_http_headers
+from relay import Sender, ffmpeg_output_failure, source_http_headers
 from ingest import hub
 
 # Login cookies belong to tiktok.com. Signed media CDN hosts must receive the public Referer
@@ -45,6 +45,44 @@ hls_blob=Sender('/bin/true',lambda *a:None,account_headers).headers_blob(
     {'url':'https://pull.example/stream.m3u8','user':'alice'})
 check('FFmpeg HLS headers enforce the same CDN cookie boundary',
       'Referer: https://www.tiktok.com/\r\n' in hls_blob and 'sessionid' not in hls_blob,hls_blob)
+
+# Production evidence was "Error opening output files: End of file" after 10 seconds.
+# Once RTMPS blocks, FFmpeg stops reading stdin and the source meter ages as a consequence;
+# that must not be misdiagnosed as TikTok/CDN starvation.
+check('FFmpeg output-open EOF is classified as publishing-side failure',
+      ffmpeg_output_failure('Error opening output files: End of file'))
+check('an HLS input 403 is not mislabeled as an RTMPS output failure',
+      not ffmpeg_output_failure('Error opening input files: Server returned 403 Forbidden'))
+
+old_forced=os.environ.get('YOUTUBE_FORCE_TRANSCODE_USERS')
+os.environ['YOUTUBE_FORCE_TRANSCODE_USERS']='@alice, bob'
+check('forced reliability mode is scoped per account',
+      ManagedYouTube.forced_mode('alice')=='matchgop' and ManagedYouTube.forced_mode('carol')=='')
+if old_forced is None:os.environ.pop('YOUTUBE_FORCE_TRANSCODE_USERS',None)
+else:os.environ['YOUTUBE_FORCE_TRANSCODE_USERS']=old_forced
+
+out_logs=[]
+tmp_out=pathlib.Path(tempfile.mkdtemp())
+mgr_out=ManagedYouTube(os.environ['FFMPEG_PATH'],lambda u:{'status':'offline','sources':[]},
+                       lambda u,m:out_logs.append(str(m)),lambda:[],tmp_out/'yt-output.json')
+refreshed=[]
+mgr_out.destinations['alice']='rtmps://a.rtmps.youtube.com/live2/old'
+def refresh_ingest(user):
+    refreshed.append(user);mgr_out.destinations[user]='rtmps://a.rtmps.youtube.com/live2/current';return {}
+mgr_out.ensure_stream=refresh_ingest
+class OutputRejected:
+    last_exit_code=187;last_source_gap=12;last_failure_side='output'
+    def __init__(self):self.sticky=[]
+    def snapshot(self):return {'source_bytes':262144,'send_mode':'copy'}
+    def send_mode(self):return 'copy'
+    def request_sticky(self,mode,user,reason):self.sticky.append((mode,user,reason));return True
+out_sender=OutputRejected()
+mgr_out._note_early_exit('alice',out_sender,300)
+check('output rejection after a long run still refreshes ingest and is not called TikTok starvation',
+      refreshed==['alice'] and mgr_out.hammer.get('alice')==1 and 'alice' not in mgr_out.starve)
+mgr_out._note_early_exit('alice',out_sender,10)
+check('second output rejection normalizes that publisher instead of reconnect storming COPY',
+      bool(out_sender.sticky) and mgr_out._sender_sticky.get('alice')=='matchgop',str(out_sender.sticky))
 
 # The manager's normal sleep lands on every full scan. The old `if/else` therefore never
 # called restart_dead_senders() for a live supervisor whose FFmpeg child was gone.

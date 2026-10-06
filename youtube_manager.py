@@ -133,6 +133,15 @@ class ManagedYouTube:
         """
         try:return str((self.journal.read()['settings'].get('send_mode') or '')).strip().lower()
         except Exception:return ''
+    @staticmethod
+    def forced_mode(user):
+        """Optional per-account reliability mode; never forces every relay to burn CPU."""
+        users={x.strip().lower().lstrip('@') for x in
+               os.getenv('YOUTUBE_FORCE_TRANSCODE_USERS','').split(',') if x.strip()}
+        if str(user or '').lower().lstrip('@') not in users:
+            return ''
+        mode=os.getenv('YOUTUBE_FORCE_TRANSCODE_MODE','matchgop').strip().lower()
+        return mode if mode in ('matchgop','fixed720','fixed1080') else 'matchgop'
     def audio_mode_note(self):
         """What the audience actually receives, for the UI line."""
         try:d=self.journal.read()
@@ -731,6 +740,13 @@ class ManagedYouTube:
         # والمرسل نفسه يحفظ مرشّحه الحالي في Sender.current_candidate — لا حاجة للقيد.
         stop=threading.Event();sender=Sender(self.ffmpeg,self.log,self.headers_for)
         u=ev['username']
+        forced=self.forced_mode(u)
+        if forced:
+            if not hub.light_available(except_user=u):
+                self.event_note(key,'ينتظر خانة ترميز موثوقة؛ لن نرجع إلى COPY غير المستقر لهذا الحساب')
+                self.log(u,'[RELAY] @%s waiting: forced %s needs a free YOUTUBE_LIGHT_MAX slot'%(u,forced))
+                return
+            self._sender_sticky[u]=forced
         if self._sender_sticky.get(u):
             sender.sticky_mode=self._sender_sticky[u]
             sender.sticky_since=time.monotonic()
@@ -741,6 +757,8 @@ class ManagedYouTube:
         # حين تبدأ الحافة بقبولنا فعلًا يُمسح العقاب وأثره — لا يُتركان حتى أول انقطاع لاحق
         sender.on_stable=lambda u=ev['username']: self.mark_stream_stable(u)
         sender.mode_override=self.send_mode_setting() or None
+        if forced:
+            self.log(u,'[RELAY] @%s forced reliability mode: %s (stable H.264/AAC/GOP)'%(u,forced))
         thread=threading.Thread(target=self.sender_loop,
             args=(key,ev['username'],ev['room_id'],destination,stop,sender),daemon=True)
         self.senders[key]={'thread':thread,'stop':stop,'sender':sender}
@@ -919,6 +937,14 @@ class ManagedYouTube:
                         if candidate is not None:self.mark_unstable(user,candidate,'start failed')
                         continue
                     except SourceStalled as e:
+                        if getattr(sender,'last_failure_side','') == 'output':
+                            # The source meter also ages while FFmpeg is blocked opening/writing
+                            # RTMPS. Do not poison TikTok candidates or jump to HLS for a YouTube
+                            # output failure; _note_early_exit refreshes/normalizes that side.
+                            self.log(user,'[WATCHDOG] @%s RTMPS output stalled (%s)'%
+                                     (user,self.safe_error(e)[:100]))
+                            stalled=False
+                            break
                         # Signed URLs in the hold cache are stale once bytes stop. Drop the
                         # hold so the next observe is honest (real Offline vs PK blip).
                         self._held.pop(user, None)
@@ -991,10 +1017,11 @@ class ManagedYouTube:
         كان يُبقي الحدث «noData» ويحرق الوقت بلا فائدة. نُبطئ النقر تصاعديًا حتى 120ث، ونُصفّر
         العدّ عند أول جلسة دامت ≥25ث (الاستقبال صار يقبلنا). صمت المصدر له مسار آخر: `stalled`."""
         code = getattr(sender, 'last_exit_code', None)
-        if code is None:
+        output_side = getattr(sender, 'last_failure_side', '') == 'output'
+        if code is None and not output_side:
             return                              # لم تخرج العملية وحدَها: لا حكم على الوجهة
         gap = float(getattr(sender, 'last_source_gap', 0.0) or 0.0)
-        if gap >= float(os.getenv('YOUTUBE_SOURCE_GAP_SUSPECT_SECONDS', '8')):
+        if gap >= float(os.getenv('YOUTUBE_SOURCE_GAP_SUSPECT_SECONDS', '8')) and not output_side:
             # جوع مصدر لا رفض وجهة: التأجيل هنا يطيل أمد الصمت الذي يراه المشاهدون. نُسرّع
             # الرصد بدل ذلك (رابط FLV موقّع جديد) ونُبقي الوتيرة الطبيعية.
             # جوعٌ موثّق بالقياس يزيد عدّاد التناوب: بعد جوعين يُقدَّم مرشح غير FLV (انظر _select_source)
@@ -1009,11 +1036,35 @@ class ManagedYouTube:
             self.retry[user] = self.retry_min
             return
         if lasted >= 25:
-            # نفس الدالة التي يستدعيها المرسل وهو يعمل: نسخة واحدة من التعافي لا نسختان
+            # نفس الدالة التي يستدعيها المرسل وهو يعمل: نسخة واحدة من التعافي لا نسختان.
+            # A confirmed output failure still becomes attempt #1 after clearing old history;
+            # otherwise every receiver drop after a long run is forgotten and a 10-second
+            # reconnect storm can never reach the normalization path.
             self.mark_stream_stable(user)
-            return
+            if not output_side:
+                return
         n = self.hammer.get(user, 0) + 1
         self.hammer[user] = n
+        if output_side and n == 1:
+            # First confirmed output-side failure: re-read the API-owned ingest/key before
+            # changing codecs. This is cheap, safe, and rules out stale in-memory routing.
+            self.destinations.pop(user, None)
+            try:
+                self.ensure_stream(user)
+                self.log(user, '[WATCHDOG] فشل خرج RTMPS؛ أُعيدت قراءة عنوان الاستقبال ومفتاحه من YouTube API')
+            except Exception as e:
+                self.log(user, '[WATCHDOG] تعذر تحديث عنوان الاستقبال بعد فشل الخرج: '+self.safe_error(e)[:100])
+        if output_side and n == 2:
+            try:snap=sender.snapshot() or {}
+            except Exception:snap={}
+            mode=str(snap.get('send_mode') or sender.send_mode() or '')
+            if float(snap.get('source_bytes') or 0) > 0 and mode in ('','auto','copy'):
+                if sender.request_sticky('matchgop', user,
+                        'تكرر رفض/انسداد خرج RTMPS مع وصول المصدر — توحيد H.264/AAC وGOP قبل المحاولة التالية'):
+                    self._sender_sticky[user]='matchgop'
+                    self.retry[user]=self.retry_min
+                    self.log(user, '[RECOVERY] سيُعاد الإرسال فورًا بـ matchgop ثابت بدل تكرار COPY المرفوض')
+                    return
         # حالة الحدث تُبدّل الحكم: إن لم يكن قد شُغِّل بعد (ready/created) فالحافة لا تقبل نشرًا
         # على حدث متوقف — الإغلاق عند ~12 ث هنا عرض لا علة، وتجديد المفتاح لن يغيّر شيئًا.
         _evs = [ev for ev in self.journal.read()['events'].values() if ev.get('username') == user]
@@ -1030,7 +1081,7 @@ class ManagedYouTube:
                 self.log(user, '[WATCHDOG] الحدث لم يبدأ بعد (youtube_status=%s): لا نُجدّد المفتاح — النشر '
                                'لا يُقبل قبل تشغيل الحدث؛ سيُعاد المحاولة بوتيرة أبطأ حتى يبدأ'
                          % (_evs[0].get('youtube_status') if _evs else '؟'))
-        if n == 3 and not not_started and gap < float(os.getenv('YOUTUBE_SOURCE_GAP_SUSPECT_SECONDS', '8')):
+        if n == 3 and not not_started and (output_side or gap < float(os.getenv('YOUTUBE_SOURCE_GAP_SUSPECT_SECONDS', '8'))):
             # المصدر يرسل والوجهة ما زالت تقفل: الشكّ في المفتاح لا في البث. نُجهّل العنوان ليُعاد
             # قراءته من YouTube API في start_sender — قراءة واحدة، بلا إنشاء ولا تعديل حالة الحدث.
             if self.destinations.pop(user, None):

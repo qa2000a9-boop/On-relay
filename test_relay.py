@@ -86,6 +86,11 @@ top = ranked[0]
 check('prefers H264 over HEVC origin', '264' in (top.get('codec') or '').lower(), 'top=%s codec=%s'%(top.get('quality_name'), top.get('codec')))
 check('still lists HEVC as fallback', any('265' in (c.get('codec') or '').lower() or 'hevc' in (c.get('codec') or '').lower() for c in ranked))
 check('sd not dropped', any(c.get('quality_name')=='sd' for c in ranked))
+# TikTok webcast/room/info returns hls_pull_url as one string on current live rooms.
+# Calling .items() on it used to throw, so the fallback disappeared exactly when needed.
+string_hls=rank_sources({'hls_pull_url':'https://pull.example/live.m3u8'})
+check('single-string HLS fallback is accepted',
+      len(string_hls)==1 and string_hls[0].get('media')=='hls',str(string_hls))
 
 # ---------- title template ----------
 tpl = os.environ['YOUTUBE_TITLE_TEMPLATE']

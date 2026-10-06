@@ -427,8 +427,12 @@ def rank_sources(source):
         try:params=json.loads((source.get('flv_pull_url_params') or {}).get(quality) or '{}')
         except (ValueError,TypeError):params={}
         add(url,quality,'flv',params)
-    for quality,url in (source.get('hls_pull_url') or {}).items():
-        add(url,quality,'hls')
+    hls=source.get('hls_pull_url') or source.get('hls_pull_url_map') or {}
+    if isinstance(hls,dict):
+        for quality,url in hls.items():add(url,quality,'hls')
+    elif isinstance(hls,str):
+        # webcast/room/info currently returns one signed HLS URL as a string, not a map.
+        add(hls,'origin','hls',assumed=True)
     add(source.get('rtmp_pull_url'),'غير مصنفة','flv',assumed=True)
     result=[];seen=set()
     for item in sorted(candidates,key=lambda c:c['score'],reverse=True):
