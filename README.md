@@ -8,7 +8,7 @@ pinned: false
 app_port: 7860
 ---
 
-# Reoo88/On — relay-v2.15-output-aware
+# Reoo88/On — relay-v2.16-cbr
 
 رصد TikTok LIVE → FFmpeg → YouTube RTMPS.
 **لا تسجيل محلي، لا أرشيف فيديو، ولا ملفات فيديو على القرص.**
@@ -45,6 +45,7 @@ TikTok LIVE
 - يميّز الحارس انسداد خرج RTMPS عن صمت TikTok: يحدّث عنوان الاستقبال أولًا، وبعد رفضين متتاليين يحوّل ذلك المذيع وحده إلى `matchgop` ثابت بدل عاصفة COPY/HLS.
 - روابط المصدر الموقعة تُرصد من جديد، مع حارس صمت افتراضي 12 ثانية.
 - للحساب الذي يلزم تثبيته منذ أول إطار: `YOUTUBE_FORCE_TRANSCODE_USERS=user1,user2` و`YOUTUBE_FORCE_TRANSCODE_MODE=matchgop`؛ يلتزم ذلك بسقف `YOUTUBE_LIGHT_MAX` ولا يعمّم الترميز على الجميع.
+- مسار x264 يستخدم CBR فعليًا (`bitrate=minrate=maxrate` مع `nal-hrd=cbr`) لا CRF محدود الذروة؛ هذا يبقي معدل البيانات ثابتًا حتى في المشاهد الساكنة ويعالج السبب المقاس لتشخيص YouTube `videoIngestionStarved` الناتج عن هبوط الفيديو إلى معدل شبه صفري.
 - الحماية من تكرار مذيع واحد ومن خلط مذيعين على مفتاح RTMPS بيئي واحد مفعلة.
 - الحالة والتوكنات تحفظ في Storage Bucket المركب على `/data`؛ كوكيز TikTok المخزنة تُكتب بصلاحية `0600`.
 - كوكي TikTok لا يُرسل إلى روابط CDN الموقعة خارج `tiktok.com`؛ طلبات الوسائط العامة تستعمل `Referer` فقط.

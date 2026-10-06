@@ -496,16 +496,20 @@ class Sender:
                 bitrate=os.getenv('VIDEO_BITRATE','').strip() or bitrate
             bufsize=str(int(int(str(bitrate).rstrip('kK'))*1.5))+'k'
             video=['-vf',vf,'-c:v','libx264','-preset',os.getenv('YOUTUBE_X264_PRESET','veryfast'),
-                   '-tune','zerolatency','-profile:v','high','-crf',os.getenv('YOUTUBE_CRF','22'),
-                   # -b:v is what makes VIDEO_BITRATE real: -crf alone lets x264 roam and
-                   # -maxrate only clamps the peaks, so a "4000k" promise to YouTube was not kept.
-                   '-b:v',bitrate,'-maxrate',bitrate,'-bufsize',bufsize,
+                   '-tune','zerolatency','-profile:v','high',
+                   # Live Control Room requires CBR. `-crf 22 -b:v/-maxrate` was only capped
+                   # CRF: a measured static 720x1280 input produced 14 kbit/s although FFmpeg's
+                   # stream header claimed 4500 kbit/s, and YouTube reported
+                   # videoIngestionStarved for both live relays. minrate + nal-hrd=cbr makes
+                   # x264 emit filler when a simple frame needs few bits (measured 4444 kbit/s),
+                   # keeping the ingest clock fed rather than merely raising a nominal field.
+                   '-b:v',bitrate,'-minrate',bitrate,'-maxrate',bitrate,'-bufsize',bufsize,
                    # IDR at least every 2 s: a viewer who stalls (or joins) re-syncs on the next
                    # keyframe instead of waiting for the source's own GOP, which is what made
                    # people leave the YouTube app and come back to get a picture again.
                    '-force_key_frames','expr:gte(t,n_forced*2)',
                    '-g',os.getenv('YOUTUBE_GOP','60'),'-keyint_min','30','-sc_threshold','0','-bf','0',
-                   '-x264-params','open-gop=0:scenecut=0:keyint=%s:min-keyint=30'%os.getenv('YOUTUBE_GOP','60'),
+                   '-x264-params','nal-hrd=cbr:force-cfr=1:open-gop=0:scenecut=0:keyint=%s:min-keyint=30'%os.getenv('YOUTUBE_GOP','60'),
                    '-pix_fmt','yuv420p','-fps_mode','cfr',
                    '-colorspace','bt709','-color_primaries','bt709','-color_trc','bt709']
         # Network output goes through the fifo pseudo-muxer instead of straight to flv.

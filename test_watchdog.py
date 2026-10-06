@@ -304,6 +304,20 @@ check('A2: YOUTUBE_ENHANCED_RTMP=off يلغي الإعلان حتى مع h265',
 check('A2: ملف محلي لا يأخذ خيارات بروتوكول rtmp',
       '-rtmp_enhanced_codecs' not in ' '.join(new_sender(logs).command(str(tmp / 'z.flv'), {'codec': 'hevc'})), '')
 
+# ── A3) معدل حي ثابت حقيقي: لا CRF مقنّعًا بعنوان 4500k ───────────────────────────
+# قياس الأمر السابق على لون ساكن 720x1280/30: 14.12 kbit/s فقط رغم -b:v 4500k، ثم
+# videoIngestionStarved من يوتيوب للحسابين. nal-hrd=cbr + minrate أعطيا 4443.72 kbit/s.
+_s_cbr = new_sender(logs, mode_override='matchgop').command(
+    'rtmps://x/live/K', {'codec': 'h264', 'label': 'hd · h264', 'width': 720, 'height': 1280})
+_j_cbr = ' '.join(_s_cbr)
+check('A3: التحويل يطلب CBR صريحًا: bitrate=minrate=maxrate ولا CRF متعارض',
+      '-b:v 4500k -minrate 4500k -maxrate 4500k' in _j_cbr and '-crf' not in _s_cbr,
+      _j_cbr[:180])
+check('A3: x264 يملأ المشاهد الساكنة ويحافظ على CFR عند بوابة يوتيوب',
+      any(a.startswith('nal-hrd=cbr:force-cfr=1:') for a in _s_cbr),
+      next((a for a in _s_cbr if 'nal-hrd' in a), 'missing'))
+_os.environ['YOUTUBE_SEND_MODE'] = 'copy'
+
 # ── H) مرصد سبب الإغلاق: stderr من FFmpeg الحقيقي يصل مصنَّفًا ومُخفًى ─────────────
 # الإنتاج قال «لم يظهر سبب مصنّف» لست جلسات متتالية. هذه الفحوصات تُثبت أن ما يقوله FFmpeg
 # فعلًا يُصنَّف ويُخزَّن ويُطبع، وأن المفتاح والرابط لا يخرجان من الإخفاء أبدًا.
