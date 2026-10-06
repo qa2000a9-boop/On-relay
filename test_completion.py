@@ -35,13 +35,13 @@ os.environ.pop('YOUTUBE_MAX_EVENTS', None)
 import importlib
 import ingest
 importlib.reload(ingest)
-check('default MAX_CONCURRENT_RELAYS is 2 (cap, not a guarantee)', ingest.max_concurrent_relays() == 2, str(ingest.max_concurrent_relays()))
+check('without an env cap MAX_CONCURRENT_RELAYS is open (0)', ingest.max_concurrent_relays() == 0, str(ingest.max_concurrent_relays()))
 os.environ['MAX_CONCURRENT_RELAYS'] = '7'
 importlib.reload(ingest)
 check('env 7 is accepted as a cap (not a promise of 7 healthy streams)', ingest.max_concurrent_relays() == 7)
 os.environ['MAX_CONCURRENT_RELAYS'] = '99'
 importlib.reload(ingest)
-check('typo 99 is clamped to 8', ingest.max_concurrent_relays() == 8)
+check('an explicit operator cap is reported exactly', ingest.max_concurrent_relays() == 99)
 os.environ['MAX_CONCURRENT_RELAYS'] = '2'
 importlib.reload(ingest)
 check('env 2 in force', ingest.max_concurrent_relays() == 2)

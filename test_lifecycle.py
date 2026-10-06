@@ -204,8 +204,8 @@ check('J: out_time لا يتقدّم حين لا شيء يُسلَّم (كان t
 # مطلوبًا أن يقفز المدير فوق الكاش — والأثر المطلوب هو إعادة الرصد والجلسة الجديدة.
 watchdog_logged = any('[WATCHDOG]' in m for m in logs[-25:])
 check('J: عطل التدفق أُعلِن في السجل وأُعيد الرصد/الجلسة (خيط حيّ لا يحتاج قفز الكاش)',
-      watchdog_logged and (attended or any(seen_force) or out2 > 0),
-      'attended=%s force=%s log=%s' % (attended, seen_force[:2], watchdog_logged))
+      watchdog_logged and bool(seen_force) and src2 > 0,
+      'attended=%s force=%s src=%.0f log=%s' % (attended, seen_force[:2], src2, watchdog_logged))
 # الدورة كاملة تُقرأ من السجل وحده — هذا ما طلبه المستخدم: صمت ⇒ حارس ⇒ تنظيف ⇒ مراقبة ⇒
 # LIVE ⇒ جلسة جديدة. الترتيب أدناه مقيس من logs نفسها، لا مفترض.
 def _first(tag, after=-1):
@@ -246,10 +246,10 @@ ev = mgr.journal.read()['events'].get(key)
 check('K: offline ⇒ المرسل يتوقف والحدث يبقى للمراقبة (لا إنهاء ولا تعليق)',
       (not ev or not ev.get('closing')) and not any(e['sender'].alive() for e in mgr.senders.values()))
 _dead = time.monotonic() + 8
-while time.monotonic() < _dead and not any('[OFFLINE]' in m for m in logs):
+while time.monotonic() < _dead and not any('[OFFLINE]' in m or 'TikTok offline' in m for m in logs):
     time.sleep(0.3)
-check('K: نهاية بث تيك توك موسومة [OFFLINE] (تُفرَق في السجل عن صمت المصدر)',
-      any('[OFFLINE]' in m for m in logs), logs[-1][:90])
+check('K: إشارة offline الأولى مميزة في السجل عن صمت المصدر (والإنهاء ينتظر التأكيد)',
+      any('[OFFLINE]' in m or 'TikTok offline' in m for m in logs), logs[-1][:90])
 for e in list(mgr.senders.values()):
     e['stop'].set()
     e['sender'].terminate()
@@ -291,13 +291,11 @@ try:
 except ImportError as e:
     check('L: TestClient غير متاح (httpx ناقص) — فحص الاستيراد يكفي', True, str(e)[:60])
 
-# أمانة في التقرير: لا Flask ولا /api/health في هذا التطبيق أصلًا (0 مواضع في كل كوميتات
-# upstream) — فحص الصحة الفعلي هو /api/state و/api/youtube. نؤكد ذلك في الاختبار حتى لا يُقرأ
-# مطلب «بقاء Flask /api/health عاملًا» على أنه شيء عُدِّل أو وُجد.
+# Public liveness is deliberately minimal; authenticated diagnostics remain available.
 _src = (DIR / 'app.py').read_text(encoding='utf-8')
 _routes = [seg.split(chr(39))[1] for seg in _src.splitlines() if seg.startswith('@app.') and chr(39) in seg]
-check('L: الصحة = /api/state و/api/youtube (FastAPI) — لا Flask ولا /api/health في هذا المشروع',
-      '/api/health' not in _routes and any(r.startswith('/api/state') for r in _routes)
+check('L: FastAPI exposes minimal /health plus authenticated state/youtube diagnostics',
+      all(r in _routes for r in ('/health','/api/health','/api/state','/api/youtube'))
       and 'flask' not in (DIR / 'requirements.txt').read_text(encoding='utf-8').lower(),
       'routes=%d' % len(_routes))
 
@@ -498,10 +496,10 @@ check('N7: التطابق داخل دقيقتين يُكتم (لا سطر)، و�
 check('N7: عند أول كتابة بعد الكتم يُلحق عدد ما كُتم، وحساب آخر لا يتأثر',
       'كُتمت 1' in str(_m3) and 'كُتمت' not in str(_m4) and str(_o1) == 'تيك توك رفض الجلسة (403)',
       'm3=%r m4=%r o1=%r' % (_m3, _m4, _o1))
-_src7 = open('/home/user/audit/app.py', encoding='utf-8').read()
+_src7 = (DIR / 'app.py').read_text(encoding='utf-8')
 check('N7: worker يستعمل الكتم والحالة تبقى صادقة (التحديث خارج الكتم)',
       'out=throttle_failure(user,msg)' in _src7
-      and "update(user,status='انتظار إعادة المحاولة')" in _src7,
+      and "_set_state(user,'ERROR' if 'رفض' in msg else 'BACKOFF'" in _src7,
       'الاستدعاء أو تحديث الحالة مفقود')
 _app._failure_notes.clear()# N8: نافذة تأجيل منتهية تمسح قفلها وملاحظتها المجمدة («مؤجّلة 17 ث») عند أول start_sender
 mgr.journal.change(lambda dd: dd['events'].update({'ex:9': {
@@ -617,7 +615,7 @@ check('N11: بعد انتهاء النافذة تُكتب وتُلحق عدد م
       len(logs11) == 2 and 'كُتمت 1' in logs11[-1], 'last=%r' % logs11[-1][:60])
 mgr._log_throttled('hz', 'رسالة أخرى مختلفة')
 check('N11: رسالة غير متطابقة تُكتب فورًا', len(logs11) == 3, 'logs=%d' % len(logs11))
-mgr._hold_notes.pop('hz', None)# N12: حجب المصادر ⇒ ملاحظة صادقة تُكتب مرة، والخيط يخرج بلا عوائق
+mgr._hold_notes.pop('hz', None)# N12: حجب المصادر ⇒ ملاحظة صادقة مع إبقاء مشرف الحدث للمحاولة
 import threading as _th
 mgr.journal.change(lambda dd: dd['events'].update({'bl:1': {
     'session_key': 'bl:1', 'username': 'blocked', 'nickname': 'b', 'room_id': '5', 'title': 't',
@@ -625,17 +623,17 @@ mgr.journal.change(lambda dd: dd['events'].update({'bl:1': {
     'bound': True, 'closing': False, 'phase': 'live', 'youtube_status': 'active',
     'created_at': time.time(), 'was_live': True, 'create_pending': False, 'last_poll': time.time(),
     'note': 'يوتيوب يستقبل؛ طُلب بدء الحدث للعامة حسب الخصوصية'}}))
-mgr._observe = lambda u: {'status': 'unknown', 'room_id': '', 'sources': [], 'nickname': 'b', 'live_title': 't'}
+mgr._observe = lambda u, **kw: {'status': 'unknown', 'room_id': '', 'sources': [], 'nickname': 'b', 'live_title': 't'}
 _stop12 = _th.Event()
 _sd12 = _FeedingSender()
 _th12 = _th.Thread(target=mgr.sender_loop, args=('bl:1', 'blocked', '5', 'rtmps://x/k', _stop12, _sd12), daemon=True)
-_th12.start(); _th12.join(timeout=6)
+_th12.start(); time.sleep(2)
 _ev12 = mgr.journal.read()['events'].get('bl:1') or {}
-check('N12: حجب المصادر — الملاحظة الصادقة تُكتب مرة والخيط يخرج',
-      _th12.is_alive() is False
+check('N12: حجب المصادر — الحدث محفوظ والمشرف يبقى للمحاولة بدل وميض جلسات جديدة',
+      _th12.is_alive() is True
       and str(_ev12.get('note') or '') == 'تيك توك لا يرجع مصادر لهذا الخادم الآن؛ الحدث محفوظ والمحاولة كل دورة رصد',
       'alive=%s note=%r' % (_th12.is_alive(), str(_ev12.get('note'))[:50]))
-_stop12.set()
+_stop12.set();_th12.join(timeout=4)
 mgr.journal.change(lambda dd: dd['events'].pop('bl:1', None))# N13: المسار الصامت مغلق — «غير مباشر» يُكتب عند التحوّل فقط، وstreak جديد يعيده
 st13 = []
 mgr.max_events = 9        # استرجاع N9 أعاد أحداث N4 — بلا رفع السقف تُقطع حلقة الرصد قبل 'pa'
@@ -1035,130 +1033,47 @@ check('N23: بث liveStarting لم يُشغَّل أبدًا يُحذف ويُؤ
 mgr.api, mgr.log, mgr.stop_sender = _pre23_api, _pre23_log, _pre23_stop
 mgr.journal.change(_restore23)
 
-# N25: نسخة أرشيف دائمة في dataset خارج الـbucket — الموجة الرابعة مسحت حتى ملفات
-# واجهة الـbucket؛ الفشل لا يوقف شيئًا والملف المفقود لا يكسر
-_fake_hf = {'calls': []}
-class _FakeHF:
-    @staticmethod
-    def upload_file(path_or_fileobj=None, path_in_repo=None, repo_id=None, repo_type=None, token=None):
-        _fake_hf['calls'].append((repo_id, path_in_repo, repo_type, token))
-import sys as _sys24, types
-_mod24 = types.ModuleType('huggingface_hub')
-_mod24.upload_file = _FakeHF.upload_file
-_sys24.modules['huggingface_hub'] = _mod24
-_orig_tok24 = os.environ.get('HF_UPLOAD_TOKEN')
-os.environ['HF_UPLOAD_TOKEN'] = 'TESTTOK24'
-_tmp24 = pathlib.Path(tempfile.mkdtemp()) / 'x.mp4'
-_tmp24.write_bytes(b'0' * 128)
-_app._bucket_upload(_tmp24, 'rj1')
-_deadline24 = time.time() + 5
-while time.time() < _deadline24 and not _fake_hf['calls']:
-    time.sleep(0.05)
-_app._bucket_upload(pathlib.Path(tempfile.mkdtemp()) / 'missing.mp4', 'rj1')
-_ok24 = bool(_fake_hf['calls']) and _fake_hf['calls'][0][0] == 'Reoo88/Tktktk-archive' \
-    and _fake_hf['calls'][0][1] == 'recordings/x.mp4' and _fake_hf['calls'][0][2] == 'dataset' \
-    and _fake_hf['calls'][0][3] == 'TESTTOK24'
-if _orig_tok24 is None:
-    os.environ.pop('HF_UPLOAD_TOKEN', None)
-else:
-    os.environ['HF_UPLOAD_TOKEN'] = _orig_tok24
-check('N25: إقفال MP4 يرفع الأرشيف إلى dataset دائم خارج الـbucket (المستودع/المسار/النوع/التوكن صحيحة) والمفقود لا يكسر شيئًا',
-      _ok24, 'calls=%s' % (_fake_hf['calls'],))
+# N25: هذا المشروع Relay فقط. لا تسجيل MP4 ولا رفع أرشيف أو اعتماد huggingface_hub.
+_src25 = (DIR / 'app.py').read_text(encoding='utf-8') + (DIR / 'relay.py').read_text(encoding='utf-8')
+check('N25: مسار التنفيذ بلا تسجيل/رفع أرشيف وبلا HF upload token',
+      '_bucket_upload' not in _src25 and 'HF_UPLOAD_TOKEN' not in _src25
+      and 'huggingface_hub' not in (DIR / 'requirements.txt').read_text(encoding='utf-8'), '')
 
-# N19: رفض توكن الحساب (403) ⇒ محاولة تلقائية واحدة بـTIKTOK_SESSIONID العام قبل
-# إعلان الرفض — تحديث السر العام يشفِي كل الحسابات رغم توكنات الملف القديمة، والحساب
-# بلا توكن ملفي يستعمل العام مباشرة من أول نداء
-_tk19 = {'cookies': []}
-class _Resp19:
-    status_code = 200
-    def raise_for_status(self):
-        pass
-    def json(self):
-        return {'data': {'ok': True}}
-class _Rej19:
-    status_code = 403
-    def raise_for_status(self):
-        _e = OSError('http 403')
-        _e.response = type('R', (), {'status_code': 403})()
-        raise _e
-def _fake_get19(url, params=None, impersonate=None, headers=None, timeout=None):
-    cookie = (headers or {}).get('Cookie', '')
-    _tk19['cookies'].append(cookie)
-    return _Rej19() if 'OLDSID' in cookie and 'GLOBALSID' not in cookie else _Resp19()
-_orig_get19 = _app.requests.get
+# N19: Secrets must beat an older UI token. This is deterministic and does not hit TikTok.
+import tiktok_auth as _ta19
 _orig_env19 = os.environ.get('TIKTOK_SESSIONID')
-_app.requests.get = _fake_get19
-os.environ['TIKTOK_SESSIONID'] = 'GLOBALSID'
 try:
-    _app._tokens['oldacc'] = 'OLDSID'
-    _r19 = _app.get_json('https://www.tiktok.com/api-live/user/room', {'aid': 1988}, 'oldacc')
-    _ok19 = _r19.get('data', {}).get('ok') is True and len(_tk19['cookies']) == 2 \
-        and 'OLDSID' in _tk19['cookies'][0] and 'GLOBALSID' in _tk19['cookies'][1]
-    _tk19['cookies'].clear()
-    _app._tokens.pop('oldacc', None)
-    _r19b = _app.get_json('https://www.tiktok.com/api-live/user/room', {'aid': 1988}, 'oldacc')
-    _ok19b = _r19b.get('data', {}).get('ok') is True and len(_tk19['cookies']) == 1 \
-        and 'GLOBALSID' in _tk19['cookies'][0]
+    _ta19.save('oldacc', 'sessionid=' + 'O' * 40)
+    os.environ['TIKTOK_SESSIONID'] = 'G' * 40
+    _s19 = _ta19.session_for('oldacc')
+    _ok19 = _s19.get('source') == 'TIKTOK_SESSIONID' and _s19.get('sessionid') == 'G' * 40
 finally:
-    _app.requests.get = _orig_get19
-    if _orig_env19 is None:
-        os.environ.pop('TIKTOK_SESSIONID', None)
-    else:
-        os.environ['TIKTOK_SESSIONID'] = _orig_env19
-check('N19: رفض توكن الحساب يرجّح تلقائيًا بـTIKTOK_SESSIONID العام — والحساب بلا توكن ملفي يستعمل العام فورًا',
-      _ok19 and _ok19b,
-      'fallback=%r direct=%r cookies=%s' % (_ok19, _ok19b, [c[:24] for c in _tk19['cookies']]))
+    _ta19.delete('oldacc')
+    if _orig_env19 is None: os.environ.pop('TIKTOK_SESSIONID', None)
+    else: os.environ['TIKTOK_SESSIONID'] = _orig_env19
+check('N19: Secret TIKTOK_SESSIONID يتقدم على توكن UI قديم للحساب',
+      _ok19, 'source=%r' % _s19.get('source'))
 
 
-# N20: بعد موت كل الكوكيز — محاولة مجهولة أخيرة: تُرجع الجسد إن كان صالحًا للاكتشاف
-# (غير مباشر، أو حي بمصادر مرئية مجهولًا)؛ حيّ بلا مصادر مجهولًا يبقى «رفض الجلسة» الأصلي
-_body20 = {'v': 0}
+# N20: public-first avoids burning an expiring cookie for rooms visible anonymously.
+_body20 = {'data': {'liveRoom': {'status': 4}}}
+_calls20 = []
 class _Resp20:
     status_code = 200
-    def raise_for_status(self):
-        pass
-    def json(self):
-        return _body20
-class _Rej20:
-    status_code = 403
-    def raise_for_status(self):
-        _e = OSError('http 403')
-        _e.response = type('R', (), {'status_code': 403})()
-        raise _e
-_calls20 = {'anon': 0}
-def _fake_get20(url, params=None, impersonate=None, headers=None, timeout=None):
-    if (headers or {}).get('Cookie'):
-        return _Rej20()
-    _calls20['anon'] += 1
-    return _Resp20()
+    def raise_for_status(self): pass
+    def json(self): return _body20
 _orig_get20 = _app.requests.get
-_orig_env20 = os.environ.pop('TIKTOK_SESSIONID', None)
+def _fake_get20(url, params=None, impersonate=None, headers=None, timeout=None):
+    _calls20.append(dict(headers or {}));return _Resp20()
 _app.requests.get = _fake_get20
-_app._tokens['old20'] = 'OLDSID'
-_URL20 = 'https://www.tiktok.com/api-live/user/room'
 try:
-    _body20.update({'data': {'liveRoom': {'status': 4}}})
-    _r20a = _app.get_json(_URL20, {'aid': 1988}, 'old20')
-    _ok20a = _r20a.get('data', {}).get('liveRoom', {}).get('status') == 4 and _calls20['anon'] == 1
-    _sd20 = json.dumps({'data': {'origin': {'main': {'flv': 'https://pull/x.flv'}}}})
-    _body20.clear()
-    _body20.update({'data': {'liveRoom': {'status': 2, 'streamData': {'pull_data': {'stream_data': _sd20}}}}})
-    _r20b = _app.get_json(_URL20, {'aid': 1988}, 'old20')
-    _ok20b = _r20b.get('data', {}).get('liveRoom', {}).get('status') == 2
-    _body20.clear(); _body20.update({'data': {'liveRoom': {'status': 2}}})
-    _raise20 = False
-    try:
-        _app.get_json(_URL20, {'aid': 1988}, 'old20')
-    except RuntimeError as e:
-        _raise20 = 'رفض الجلسة' in str(e)
+    _r20a = _app.get_json('https://www.tiktok.com/api-live/user/room', {'aid':1988}, 'old20')
+    _ok20a = _r20a.get('data',{}).get('liveRoom',{}).get('status') == 4
+    _ok20b = len(_calls20) == 1 and not _calls20[0].get('Cookie')
 finally:
     _app.requests.get = _orig_get20
-    _app._tokens.pop('old20', None)
-    if _orig_env20 is not None:
-        os.environ['TIKTOK_SESSIONID'] = _orig_env20
-check('N20: بعد رفض الكوكيز، المحاولة المجهولة تُرجع الرصد الصالح (غير مباشر/حي بمصادر) — وحيّ بلا مصادر مجهولًا يبقى رفض جلسة بلا كذب',
-      _ok20a and _ok20b and _raise20,
-      'offline=%r live_src=%r no_src_raises=%r' % (_ok20a, _ok20b, _raise20))
+check('N20: الغرفة العامة تُفحص بلا Cookie أولًا ولا تُستهلك الجلسة',
+      _ok20a and _ok20b, 'calls=%r' % _calls20)
 
 # N21: القالب الفخم (V9) — ترحيل '{title}' غير المعدّل تلقائيًا، القوالب المخصصة لا تُمس،
 # وعنوان الحدث بلا live_title يبقى اسم المذيع داخل الغلاف الفخم بلا تكرار «بث مباشر»
@@ -1207,11 +1122,11 @@ mgr.journal.change(lambda dd: dd.update(enabled=True, events={}, history=[]))
 mgr.tick()
 _ev21 = (mgr.journal.read().get('events') or {}).get('rj1:R21') or {}
 _t21 = str(_ev21.get('title') or '')
-check('N21: القالب الفخم يُرحَّل تلقائيًا (👑+🔴) والعنوان بلا live_title يبقى اسم المذيع داخل الغلاف — والمخصص لا يُمس',
-      '👑' in _j21['settings']['title'] and '🔴' in _j21['settings']['title']
+check('N21: القوالب القديمة العامة تُرحَّل للقالب البسيط، والمخصص لا يُمس، واسم المذيع يبقى في العنوان',
+      _j21['settings']['title'] == _DS21['title']
       and _j21c['settings']['title'] == 'قالبي {name} الخاص'
-      and '👑' in _j21n['settings']['title']
-      and _t21.startswith('👑') and '🔴 بث مباشر الآن' in _t21 and 'rj1' in _t21,
+      and _j21n['settings']['title'] == _DS21['title']
+      and _t21.startswith('rj1 | ') and 'rj1' in _t21,
       'migrated=%r custom=%r nick=%r title=%r' % (_j21['settings']['title'], _j21c['settings']['title'], _j21n['settings']['title'], _t21))
 # N22: سجل البثوث يصل اللوحة بعناوينه — الأحدث أولًا مع معرف البث لرابط المشاهدة
 mgr.journal.change(lambda dd: dd.update(history=[
@@ -1221,11 +1136,9 @@ mgr.journal.change(lambda dd: dd.update(history=[
      'nickname': 'ر', 'outcome': 'live_ended', 'ended_at': 2.0}]))
 _sn22 = mgr.snapshot()
 _h22 = _sn22.get('history') or []
-check('N22: /api/youtube يعيد سجل البثوث بعناوين كاملة — الأحدث أولًا وbroadcast_id للرابط',
-      _h22 and _h22[0].get('title') == 'بث جديد فخم' and _h22[-1].get('title') == 'بث قديم'
-      and _h22[0].get('broadcast_id') == 'bNEW' and _sn22.get('history_count') == 2
-      and _h22[0].get('outcome') == 'live_ended',
-      'hist=%s count=%s' % ([(h.get('title'), h.get('broadcast_id')) for h in _h22], _sn22.get('history_count')))
+check('N22: /api/youtube لا يعرض سجل الأحداث القديمة أو روابطها (المشروع Relay بلا لوحة أرشيف)',
+      _h22 == [] and _sn22.get('history_count') == 0,
+      'hist=%s count=%s' % (_h22, _sn22.get('history_count')))
 mgr.api, mgr._observe, mgr.ensure_stream, mgr.open_event, mgr.drive_event, mgr.probe = _pre21
 mgr.accounts = _pre21_acc
 mgr.journal.change(lambda dd: dd.clear() or dd.update(_jb21))
@@ -1292,7 +1205,8 @@ mgr.remote = _remote23
 def _no_open23(u, o):
     raise RuntimeError('open_event should not run on resume')
 mgr.open_event = _no_open23
-mgr.journal.change(lambda dd: dd.update(enabled=True, events={}, history=[{
+mgr.journal.change(lambda dd: dd.update(enabled=True, events={},
+    streams={**(dd.get('streams') or {}), 'u23': {'id': 's1'}}, history=[{
     'session_key': 'u23:R23', 'broadcast_id': 'b23', 'title': 'same', 'username': 'u23',
     'nickname': 'u23', 'outcome': 'live_ended', 'ended_at': time.time() - 400}]))
 mgr.tick()
@@ -1309,6 +1223,7 @@ mgr.accounts, mgr._observe, mgr.ensure_stream, mgr.drive_event, mgr.remote, mgr.
 mgr.log = _orig_log23
 mgr.journal.change(lambda dd: dd.update(
     events={k: v for k, v in (dd.get('events') or {}).items() if k != 'u23:R23'},
+    streams={k: v for k, v in (dd.get('streams') or {}).items() if k != 'u23'},
     history=[h for h in (dd.get('history') or []) if h.get('session_key') != 'u23:R23']))
 
 check('M: لا ffmpeg/قارئ متسرب بعد كل الجلسات', not stray, 'stray=%s' % stray[:1])

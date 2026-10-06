@@ -62,4 +62,4 @@ ENV TZ=Asia/Baghdad \
     YOUTUBE_VIDEO_MODE=original
 
 EXPOSE 7860
-CMD ["sh", "-c", "exec uvicorn app:app --host 0.0.0.0 --port ${PORT:-7860} --timeout-graceful-shutdown 65"]
+CMD ["sh", "-c", "exec uvicorn app:app --host 0.0.0.0 --port ${PORT:-7860} --timeout-graceful-shutdown 65 --no-access-log"]

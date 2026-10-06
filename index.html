@@ -31,11 +31,18 @@ a{color:#79dcc5}
 </style></head><body><main>
 <header class="row" style="justify-content:space-between">
   <div><small>TikTok Live Monitor → Direct Relay → YouTube</small><h1>رصد البث المباشر</h1></div>
-  <span class="badge" id="sysbadge">System</span>
+  <div class="row"><span class="badge" id="sysbadge">System</span><button class="secondary" id="logout" type="button" hidden>خروج</button></div>
 </header>
 <p id="error" hidden></p>
 
-<section class="panel" id="accounts-panel">
+<section class="panel" id="login-panel">
+  <h2>دخول الإدارة</h2>
+  <p>استخدم كلمة السر المحفوظة في Secret باسم <code>PASSWORD</code>. لا تستخدم توكن Hugging Face هنا.</p>
+  <form id="login" class="row"><input id="admin-password" type="password" autocomplete="current-password" placeholder="كلمة السر" required><button>دخول</button></form>
+  <p id="login-error" hidden></p>
+</section>
+
+<section class="panel" id="accounts-panel" hidden>
   <h2>Accounts</h2>
   <form id="add" class="row"><input id="username" placeholder="اسم المستخدم أو رابط الحساب" required>
     <input id="token" placeholder="توكن sessionid — اختياري للغرف 18+">
@@ -56,7 +63,7 @@ a{color:#79dcc5}
   </details>
 </section>
 
-<section class="panel" id="youtube-panel">
+<section class="panel" id="youtube-panel" hidden>
   <h2>YouTube</h2>
   <div class="row">
     <button id="ytcheck" class="secondary">فحص OAuth والقناة</button>
@@ -94,12 +101,14 @@ a{color:#79dcc5}
   </details>
 </section>
 
-<section class="panel" id="system-panel">
+<section class="panel" id="system-panel" hidden>
   <h2>System</h2>
   <div class="kv">
     <b>Monitoring</b><span id="mon">—</span>
     <b>الحسابات</b><span id="nacc">—</span>
     <b>Relay active</b><span id="nrel">—</span>
+    <b>CPU</b><span id="ncpu">—</span>
+    <b>RAM</b><span id="nram">—</span>
     <b>آخر خطأ</b><span id="lasterr">لا يوجد</span>
   </div>
   <h2 style="margin-top:16px">السجل الحي</h2>
@@ -110,10 +119,20 @@ a{color:#79dcc5}
 <script>
 const $=id=>document.getElementById(id),esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 let settingsLoaded=false,channelId='',lastY=null,polling=false,pollingSince=0;
+let authHeader='';try{authHeader=sessionStorage.getItem('on-basic-auth')||''}catch{}
 function error(text){$('error').textContent=text;$('error').hidden=!text}
+function showAuth(ok){
+  $('login-panel').hidden=ok;$('accounts-panel').hidden=!ok;$('youtube-panel').hidden=!ok;$('system-panel').hidden=!ok;$('logout').hidden=!ok;
+  if(!ok){authHeader='';try{sessionStorage.removeItem('on-basic-auth')}catch{};$('admin-password').focus()}
+}
+function basicHeader(password){
+  const bytes=new TextEncoder().encode('admin:'+password);let raw='';for(const b of bytes)raw+=String.fromCharCode(b);return 'Basic '+btoa(raw)
+}
 async function api(url,method='GET',body){
-  const r=await fetch(url,{method,cache:'no-store',headers:body?{'Content-Type':'application/json'}:{},body:body?JSON.stringify(body):undefined});
+  const headers={};if(body)headers['Content-Type']='application/json';if(authHeader)headers.Authorization=authHeader;
+  const r=await fetch(url,{method,cache:'no-store',headers,body:body?JSON.stringify(body):undefined});
   let j;try{j=await r.json()}catch{}
+  if(r.status===401){showAuth(false);throw Error('كلمة السر غير صحيحة أو انتهت جلسة الصفحة')}
   if(!r.ok)throw Error(typeof j?.detail==='string'?j.detail:'تعذر تنفيذ الطلب');return j;
 }
 function fillSettings(s){$('privacy').value=s.privacy||'public';$('titletemplate').value=s.title||'';$('desctemplate').value=s.description||'';settingsLoaded=true}
@@ -123,6 +142,7 @@ function stateLabel(st){
 }
 function fmtDur(s){s=Math.max(0,s|0);const h=Math.floor(s/3600),m=Math.floor((s%3600)/60);return h?h+'س '+m+'د':m+'د '+ (s%60)+'ث'}
 async function refresh(){
+  if(!authHeader||document.hidden)return;
   if(polling&&Date.now()-(pollingSince||0)<30000)return;
   polling=true;pollingSince=Date.now();
   try{
@@ -181,7 +201,7 @@ async function refresh(){
     const lastErr=tasks.map(t=>t.last_error).filter(Boolean)[0] || (s0.logs||[]).filter(l=>/error|فشل|stall|خطأ/i.test(l.message||'')).slice(-1)[0]?.message || 'لا يوجد';
     $('mon').textContent=s0.monitor_running?'يعمل':'متوقف';
     $('nacc').textContent=String(tasks.length);
-    $('nrel').textContent=String(s0.active_relays||evs.length||0)+' / '+(s0.max_concurrent_relays||'?');
+    $('nrel').textContent=String(s0.active_relays||evs.length||0)+' / '+(Number(s0.max_concurrent_relays)===0?'∞':(s0.max_concurrent_relays||'?'));
     $('ncpu').textContent=(s0.cpu_pct_of_quota!=null
         ? (s0.cpu_pct_of_quota+'% من '+(s0.quota_cpus||'?')+' vCPU')
         : (s0.load1!=null?('load '+s0.load1):'—'));
@@ -207,6 +227,10 @@ function renderTiktok(t){if(!t){$('tokstate').innerHTML='';return}
   rows+=accts.map(([u,v])=>`<div>@${esc(u)} — ${v.authenticated?esc(v.masked):'يعتمد على العام'}</div>`).join('');
   $('tokstate').innerHTML=rows}
 function tokShow(html){const e=$('tokresult');e.innerHTML=html;e.hidden=false}
+$('login').onsubmit=async e=>{e.preventDefault();const p=$('admin-password').value;const msg=$('login-error');msg.hidden=true;
+  authHeader=basicHeader(p);try{await api('/api/state');try{sessionStorage.setItem('on-basic-auth',authHeader)}catch{};$('admin-password').value='';showAuth(true);await refresh()}
+  catch(err){showAuth(false);msg.textContent='تعذر الدخول: '+String(err.message||err);msg.hidden=false}};
+$('logout').onclick=()=>{showAuth(false);error('');$('login-error').hidden=true};
 $('tokvalidate').onclick=async()=>{const raw=$('tokinput').value.trim();if(!raw){tokShow('الصق التوكن أولًا');return}
   try{$('tokvalidate').disabled=true;const r=await api('/api/tiktok/token/validate','POST',{token:raw});tokShow(esc(r.message||''));if(r.ok)await refresh()}catch(e){tokShow(esc(e.message))}finally{$('tokvalidate').disabled=false}};
 $('toksave').onclick=async()=>{const raw=$('tokinput').value.trim();if(!raw){tokShow('الصق التوكن أولًا');return}
@@ -225,5 +249,5 @@ document.addEventListener('click',async e=>{const b=e.target.closest('button');i
 }catch(e){error(e.message)}});
 $('reload').onclick=()=>refresh();
 document.addEventListener('visibilitychange',()=>{if(!document.hidden)refresh()});
-refresh();setInterval(refresh,5000);
+showAuth(!!authHeader);if(authHeader)refresh();setInterval(refresh,10000);
 </script></body></html>

@@ -406,9 +406,9 @@ os.environ.pop('YOUTUBE_FIFO_TIMESHIFT', None)
 _joined = ' '.join(_s_slow)
 check('I: مع الحجز يبقى الطابور صريحًا وإهدار الحزم مفعّلًا (تركيب مدروس لا نصف إصلاح)',
       '-timeshift 12' in _joined and '-queue_size' in _joined and '-drop_pkts_on_overflow 1' in _joined, '')
-check('I: بلا حجز يبقى الطابور صريحًا (5000 حزمة) مع إسقاط عند الامتلاء لا احتباس يُلجم المصدر',
-      '-timeshift' not in ' '.join(_s_fast) and '-queue_size 5000' in ' '.join(_s_fast)
-      and '-drop_pkts_on_overflow 1' in ' '.join(_s_fast), '')
+check('I: بلا حجز يكون الخرج FLV مباشرًا؛ لا fifo مخفي يكذب في out_time أو يحبس المصدر',
+      '-timeshift' not in ' '.join(_s_fast) and '-queue_size' not in ' '.join(_s_fast)
+      and '-drop_pkts_on_overflow' not in ' '.join(_s_fast) and '-f flv' in ' '.join(_s_fast), '')
 
 
 # ── K) مُبلِّغ الاستقرار: يُخبر المدير أن الحافة قبلتنا، مرة واحدة، وهو حيّ ──────────

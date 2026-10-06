@@ -3,8 +3,7 @@ import os, re, json, time, threading, shutil, secrets, logging
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from urllib.parse import urlparse
-from fastapi import FastAPI, Depends, HTTPException, Request
-from fastapi.security import HTTPBasic, HTTPBasicCredentials
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel
 from curl_cffi import requests
@@ -75,39 +74,59 @@ os.environ.setdefault('YOUTUBE_SCAN_SECONDS',os.getenv('CHECK_INTERVAL','20'))
 print('[BOOT] TikTok Live Monitor → Direct Relay → YouTube  version=%s CHECK_INTERVAL=%s SOURCE_STALL_TIMEOUT=%s rtmp=%s'%(APP_VERSION,INTERVAL,SOURCE_STALL_TIMEOUT,'yes' if rtmp_configured() else 'no'),flush=True)
 
 lock=threading.RLock(); tasks={}; events=[]
-security=HTTPBasic()
 _monitor_alive=threading.Event()
 _last_monitor_cycle=0.0
 _monitor_stop=threading.Event()
 _states=('OFFLINE','CHECKING','LIVE_DETECTED','STARTING','LIVE','STALLED','RECONNECTING','STOPPING','ERROR','BACKOFF')
 
-def auth(c:HTTPBasicCredentials=Depends(security)):
-    if not (secrets.compare_digest(c.username.encode(),b'admin') and secrets.compare_digest(c.password.encode(),PASSWORD.encode())):
-        raise HTTPException(401,'Unauthorized',headers={'WWW-Authenticate':'Basic'})
-
 app=FastAPI(docs_url=None,redoc_url=None,openapi_url=None)
 
 @app.middleware('http')
 async def _auth_mw(request:Request,call_next):
-    # /health is public so the container/orchestrator can probe liveness without secrets.
-    if request.url.path in ('/health','/healthz'):
-        return await call_next(request)
+    # The HTML shell is public so an embedded Space can show its own login form. Browsers
+    # commonly suppress HTTP-Basic prompts in cross-origin iframes; every data/mutation API
+    # remains protected. /health stays minimal and public for the platform probe.
+    public=request.url.path in ('/','/health','/healthz')
+    allowed=public
     header=request.headers.get('authorization') or ''
-    if header.lower().startswith('basic '):
+    if not allowed and header.lower().startswith('basic '):
         import base64
         try:
-            raw=base64.b64decode(header.split(None,1)[1]).decode()
+            raw=base64.b64decode(header.split(None,1)[1],validate=True).decode()
             user,sep,pw=raw.partition(':')
-            if sep and secrets.compare_digest(user.encode(),b'admin') and secrets.compare_digest(pw.encode(),PASSWORD.encode()):
-                return await call_next(request)
+            allowed=bool(sep and secrets.compare_digest(user.encode(),b'admin') and
+                         secrets.compare_digest(pw.encode(),PASSWORD.encode()))
         except Exception:
-            pass
-    return JSONResponse({'detail':'Unauthorized'},status_code=401,headers={'WWW-Authenticate':'Basic'})
+            allowed=False
+    if allowed:
+        response=await call_next(request)
+    else:
+        # No WWW-Authenticate challenge here: browsers may suppress or mishandle native Basic
+        # prompts inside the Hugging Face iframe. The in-page form sends the same Basic header.
+        response=JSONResponse({'detail':'Unauthorized'},status_code=401)
+    # The panel carries credentials and operational data: never cache it in an intermediary.
+    response.headers['Cache-Control']='no-store'
+    response.headers['X-Content-Type-Options']='nosniff'
+    response.headers['Referrer-Policy']='no-referrer'
+    response.headers['Permissions-Policy']='camera=(), microphone=(), geolocation=()'
+    response.headers['Content-Security-Policy']=(
+        "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "
+        "script-src 'self' 'unsafe-inline'; connect-src 'self'; object-src 'none'; "
+        "base-uri 'none'; form-action 'self'; frame-ancestors 'self' https://huggingface.co https://*.huggingface.co")
+    return response
 
 def log(user,msg):
+    text=str(msg or '').replace('\r',' ').replace('\n',' ')
     with lock:
-        events.append({'time':time.strftime('%H:%M:%S'),'user':user,'message':msg})
+        events.append({'time':time.strftime('%H:%M:%S'),'user':user,'message':text})
         del events[:-100]
+    # Container logs used to contain only 5-second dashboard access lines, so a production
+    # noData incident had no diagnostic trace.  Emit the already operator-facing event stream,
+    # with a final defensive redaction for URLs and credential-shaped query fields.
+    if str(os.getenv('LOG_EVENTS_STDOUT','1')).lower() not in ('0','false','off','no'):
+        safe=re.sub(r'\b(?:rtmps?|rtsp|https?)://\S+','«رابط-مخفي»',text)
+        safe=re.sub(r'(?i)(sessionid|token|key|auth)\s*[=:]\s*[^\s;&]+',r'\1=«مخفي»',safe)
+        print('[EVENT] @%s %s'%(str(user or 'system')[:48],safe[:700]),flush=True)
 
 def update(user,**kw):
     with lock:
@@ -153,7 +172,15 @@ def load_tokens():
         except (ValueError,OSError):pass
 def save_tokens():
     with lock:
-        tmp=ROOT/'tokens.tmp';tmp.write_text(json.dumps(_tokens));tmp.replace(TOKENS)
+        tmp=ROOT/'tokens.tmp'
+        tmp.write_text(json.dumps(_tokens))
+        # This is a legacy compatibility store containing live TikTok cookies.  Keep it
+        # owner-only just like tiktok_auth.py's primary store, including after replace().
+        try:tmp.chmod(0o600)
+        except OSError:pass
+        tmp.replace(TOKENS)
+        try:TOKENS.chmod(0o600)
+        except OSError:pass
 def set_token(user,token):
     token=(token or '').strip()
     with lock:
@@ -846,69 +873,11 @@ def _pick_last_error(tasks_map):
 @app.get('/health')
 @app.get('/healthz')
 def health_public():
-    with lock:
-        n=len(tasks);enabled=sum(1 for t in tasks.values() if t.get('enabled'))
-        last_error, last_error_user=_pick_last_error(tasks)
-        users=list(tasks.items())
-    active=hub.active_count()
-    yt_health={}
-    try:
-        for ev in (youtube.snapshot().get('events') or []):
-            if ev.get('username'):
-                yt_health[ev['username']]=ev
-    except Exception:
-        yt_health={}
-    per=[]
-    for u,tsk in users:
-        rs=_relay_snapshot(u)
-        ye=yt_health.get(u) or {}
-        per.append({'username':u,'status':tsk.get('state') or '',
-                    'last_data_time':rs.get('last_data_time'),
-                    'bytes_received':rs.get('bytes_received') or 0,
-                    'relay_pid':rs.get('relay_pid'),'relay_alive':bool(rs.get('relay_alive')),
-                    'room_id':tsk.get('room_id') or '','source':tsk.get('source') or '',
-                    'restarts':rs.get('restarts') or 0,'dest':rs.get('relay_dest') or '',
-                    'last_error':tsk.get('last_error') or '','source_age':rs.get('source_age'),
-                    'output_seconds':rs.get('output_seconds') or 0,
-                    'send_mode':rs.get('send_mode') or '',
-                    'youtube_health':str(ye.get('youtube_health') or ''),
-                    'youtube_issues':str(ye.get('youtube_issues') or '')[:120],
-                    'youtube_status':str(ye.get('youtube_status') or '')})
-    res=resource_snapshot()
-    mgr=bool(youtube.manager_thread and youtube.manager_thread.is_alive())
-    y_events=0; y_hist=0; y_senders=0; y_status=''; y_skip=''
-    try:
-        jd=youtube.journal.read()
-        y_events=len(jd.get('events') or {})
-        y_hist=len(jd.get('history') or [])
-        y_status=str(getattr(youtube,'status_text','') or '')[:160]
-        y_senders=sum(1 for e in (youtube.senders or {}).values() if e.get('thread') and e['thread'].is_alive())
-        skip=getattr(youtube,'_skip_last',None) or {}
-        if skip:
-            y_skip='; '.join('%s: %s'%(u,str(t)[:80]) for u,t in list(skip.items())[-3:])[:200]
-        try:
-            acc=list(youtube.accounts() or [])
-            y_skip=(y_skip+(' | accounts='+','.join(acc)[:80])).strip(' |')
-        except Exception:
-            pass
-    except Exception:
-        pass
-    return {'application':'running','monitor':'running' if _monitor_alive.is_set() else 'stopped',
-            'accounts':n,'enabled':enabled,'active_relays':active,
-            'max_concurrent_relays':max_concurrent_relays(),
-            'source_stall_timeout':SOURCE_STALL_TIMEOUT,
-            'load1':res.get('load1'),'cpus':res.get('cpus'),
-            'mem_total_mb':res.get('mem_total_mb'),'mem_avail_mb':res.get('mem_avail_mb'),
-            'quota_cpus':res.get('quota_cpus'),'cpu_cores_used':res.get('cpu_cores_used'),
-            'cpu_pct_of_quota':res.get('cpu_pct_of_quota'),
-            'last_monitor_cycle':_last_monitor_cycle,'last_error':last_error,
-            'last_error_user':last_error_user,
-            'version':APP_VERSION,'rtmp_configured':rtmp_configured(),
-            'metadata_automation':_oauth_automation_on(),
-            'youtube_manager':'running' if mgr else 'stopped',
-            'youtube_status':y_status,'youtube_events':y_events,'youtube_history':y_hist,
-            'youtube_senders':y_senders,'youtube_skip':y_skip,
-            'broadcasters':per}
+    # Liveness is intentionally non-secret.  Detailed usernames, room IDs, errors and
+    # YouTube state belong to the authenticated /api/health and /api/state endpoints.
+    return {'status':'ok','application':'running',
+            'monitor':'running' if _monitor_alive.is_set() else 'starting',
+            'version':APP_VERSION}
 
 @app.get('/api/health')
 def health_detail():

@@ -1,3 +1,5 @@
-fastapi>=0.115,<1
-uvicorn>=0.30,<1
-curl_cffi>=0.16.3,<1
+# Direct runtime dependencies are pinned so a rebuild does not silently change the relay.
+fastapi==0.142.2
+uvicorn==0.54.0
+curl_cffi==0.16.3
+pydantic==2.13.5

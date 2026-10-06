@@ -110,7 +110,8 @@ check('requirements has no huggingface_hub', 'huggingface_hub' not in (ROOT/'req
 # ---------- health + monitor isolation ----------
 h = app.health_public()
 check('TEST public /health', h.get('application')=='running', str(h))
-check('health has accounts/active_relays', 'accounts' in h and 'active_relays' in h)
+check('public health is minimal (no account/relay details)',
+      set(h)<= {'status','application','monitor','version'}, str(h))
 # TEST 1: offline account does not start ffmpeg
 app.tasks['offlineuser'] = app._blank_task()
 app.tasks['offlineuser']['enabled'] = True
@@ -284,8 +285,8 @@ check('active_count is ffmpeg not idle threads', hub.active_count()==2)
 hub.release('e1'); hub.release('e2')
 check('env free after release', not hub.env_key_busy())
 h=app.health_public()
-check('health has last_error field', 'last_error' in h, str(h.keys()))
-check('health has last_error_user field', 'last_error_user' in h, str(h.keys()))
+check('public health hides last_error', 'last_error' not in h, str(h.keys()))
+check('public health hides last_error_user', 'last_error_user' not in h, str(h.keys()))
 check('health has version', bool(h.get('version')))
 
 # Null TikTok payloads must be Offline, not AttributeError → sticky last_error
@@ -313,11 +314,11 @@ try:
     app._check_account('staleerr')
     check('offline clears last_error', app.tasks['staleerr'].get('last_error')=='', str(app.tasks['staleerr']))
     check('offline after error is OFFLINE', app.tasks['staleerr']['state']=='OFFLINE')
+    h=app.health_detail()
+    check('authenticated detail last_error empty after offline', not h.get('last_error'), str(h))
     h=app.health_public()
-    check('health last_error empty after offline', not h.get('last_error'), str(h))
-    h=app.health_public()
-    check('health lists broadcasters', isinstance(h.get('broadcasters'), list))
-    check('health metadata_automation field', 'metadata_automation' in h)
+    check('public health does not list broadcasters', 'broadcasters' not in h)
+    check('public health hides metadata automation', 'metadata_automation' not in h)
 finally:
     app.observe_session = orig
     app.tasks.pop('staleerr', None)
@@ -381,7 +382,7 @@ yt.journal.change(lambda d: d['events'].pop('bob:1', None))
 
 df=(ROOT/'Dockerfile').read_text()
 check('Dockerfile stall default 12', 'SOURCE_STALL_TIMEOUT=12' in df and 'YOUTUBE_SOURCE_STALL_SECONDS=12' in df)
-check('Dockerfile concurrent cap 5', 'MAX_CONCURRENT_RELAYS=5' in df and 'YOUTUBE_MAX_EVENTS=5' in df)
+check('Dockerfile concurrent cap 4', 'MAX_CONCURRENT_RELAYS=4' in df and 'YOUTUBE_MAX_EVENTS=4' in df)
 mgr_src=(ROOT/'youtube_manager.py').read_text()
 check('run_manager calls restart_dead_senders', 'restart_dead_senders' in mgr_src.split('def run_manager')[1])
 pump=(ROOT/'relay.py').read_text()

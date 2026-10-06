@@ -774,10 +774,21 @@ class ManagedYouTube:
                 if not since:
                     entry['idle_since']=time.monotonic()
                     continue
-                if time.monotonic()-since<3:
+                # A brand-new supervisor may legitimately spend tens of seconds probing
+                # several signed renditions before FFmpeg exists.  A supervisor that has
+                # already received media and then lost its child should recover quickly.
+                try:snap=snd.snapshot() if snd else {}
+                except Exception:snap={}
+                had_media=bool(snap.get('last_source_at') or snap.get('output_seconds') or
+                               getattr(snd,'last_exit_code',None) is not None)
+                idle_limit=(max(3.0,float(os.getenv('YOUTUBE_DEAD_FFMPEG_RECYCLE_SECONDS','5')))
+                            if had_media else
+                            max(30.0,float(os.getenv('YOUTUBE_SUPERVISOR_START_SECONDS','120'))))
+                if time.monotonic()-since<idle_limit:
                     continue
                 self.log(ev.get('username') or key,
-                         '[RELAY] @%s sender thread without FFmpeg; recycle'%ev.get('username'))
+                         '[RELAY] @%s sender thread without FFmpeg for %.0fs; recycle'%
+                         (ev.get('username'),idle_limit))
                 if not self.stop_sender(key):
                     continue
                 self.start_sender(key); n+=1
@@ -806,7 +817,13 @@ class ManagedYouTube:
         user=(self.journal.read()['events'].get(key) or {}).get('username')
         if entry['thread'].is_alive():
             entry['thread'].join(timeout=3)
-            if entry['thread'].is_alive():return False
+            if entry['thread'].is_alive():
+                # A network read can outlive its advertised timeout.  Keeping that stopped
+                # supervisor in `senders`/RelayHub blocked every replacement forever: the
+                # production symptom was LIVE + YouTube noData + no FFmpeg PID for 14+ min.
+                # The stop flag fences the old loop (it checks it before every new send), so
+                # detach its dead FFmpeg slot and let a fresh supervisor recover the event.
+                self.log(user or key,'[WATCHDOG] sender did not exit in 3s; detach stopped supervisor and recover')
         self.senders.pop(key,None)
         if user:hub.release(user,'oauth')
         return True
@@ -1743,11 +1760,19 @@ class ManagedYouTube:
                         if now-last_tick>=self.scan:
                             self.tick()
                             last_tick=now
-                        else:
-                            self.restart_dead_senders()
+                        # Run the fast watchdog after *every* manager pass.  Previously the
+                        # normal sleep landed exactly on the next scan, so this `else` branch
+                        # was skipped forever when a supervisor thread lived but its FFmpeg
+                        # child had died.  The event then remained live/noData indefinitely.
+                        self.restart_dead_senders()
                     d=self.journal.read()
                     if not d['enabled'] and not d['events']:self.set_status('الأتمتة معطلة؛ لا إرسال ولا إنشاء أحداث')
-                    dead=any(not (e.get('thread') and e['thread'].is_alive()) for e in list(self.senders.values()))
+                    def _dead_sender(e):
+                        th=e.get('thread');snd=e.get('sender')
+                        try:ff=bool(snd and snd.alive())
+                        except Exception:ff=False
+                        return not (th and th.is_alive() and ff)
+                    dead=any(_dead_sender(e) for e in list(self.senders.values()))
                     remain=self.scan-(time.monotonic()-last_tick)
                     delay=2.0 if dead else max(1.0, min(self.scan, remain if remain>0 else self.scan))
                 except Exception as e:

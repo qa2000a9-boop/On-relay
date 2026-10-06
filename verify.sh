@@ -18,6 +18,8 @@ print('PASS  no recorder / no video download API')
 PY
 
 python3 test_concurrency.py "$ROOT"
+python3 test_regressions.py "$ROOT"
+python3 test_relay.py "$ROOT"
 python3 test_completion.py "$ROOT"
 # Optional heavy tests when ffmpeg exists
 if command -v ffmpeg >/dev/null 2>&1; then
