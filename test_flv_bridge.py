@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""Deterministic decoder-record/reconnect tests; no network or transcoding."""
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT=pathlib.Path(sys.argv[1] if len(sys.argv)>1 else pathlib.Path(__file__).parent).resolve()
+sys.path.insert(0,str(ROOT))
+from flv_bridge import FLVBridge  # noqa: E402
+
+passed=failed=0
+def check(name,ok,detail=''):
+    global passed,failed
+    if ok:
+        passed+=1;print('PASS ',name)
+    else:
+        failed+=1;print('FAIL ',name,detail)
+
+def tag(kind,ts,body):
+    size=len(body)
+    header=bytes([kind])+size.to_bytes(3,'big')+bytes([
+        (ts>>16)&255,(ts>>8)&255,ts&255,(ts>>24)&255,0,0,0])
+    return header+body+(11+size).to_bytes(4,'big')
+
+def flv(*records):
+    return b'FLV\x01\x05\x00\x00\x00\x09\x00\x00\x00\x00'+b''.join(records)
+
+def parse(blob):
+    assert blob[:3]==b'FLV'
+    offset=int.from_bytes(blob[5:9],'big')+4;out=[]
+    while offset+15<=len(blob):
+        header=blob[offset:offset+11];size=int.from_bytes(header[1:4],'big')
+        total=11+size+4
+        assert offset+total<=len(blob)
+        body=blob[offset+11:offset+11+size]
+        assert int.from_bytes(blob[offset+11+size:offset+total],'big')==11+size
+        ts=(header[7]<<24)|(header[4]<<16)|(header[5]<<8)|header[6]
+        out.append((header[0]&31,ts,body));offset+=total
+    assert offset==len(blob)
+    return out
+
+def chunked(bridge,data):
+    cuts=(1,2,7,3,19,5,31,11);out=[];pos=0;i=0
+    while pos<len(data):
+        n=cuts[i%len(cuts)];out.append(bridge.feed(data[pos:pos+n]));pos+=n;i+=1
+    return b''.join(out)
+
+def seq(codec,cfg,legacy=True,frame=1):
+    if legacy:
+        codec_id=7 if codec=='avc1' else 12
+        return bytes([(frame<<4)|codec_id,0,0,0,0])+cfg
+    return bytes([0x80|(frame<<4)])+codec.encode()+cfg
+
+def coded(codec,payload,cts=b'\x00\x00\x00',legacy=True,frame=2):
+    if legacy:
+        codec_id=7 if codec=='avc1' else 12
+        return bytes([(frame<<4)|codec_id,1])+cts+payload
+    return bytes([0x80|(frame<<4)|1])+codec.encode()+cts+payload
+
+AVC_A=bytes.fromhex('0142c00dffe100166742c00dda0507ec0440000003004000000ca3c50aa801000468ce0fc8')
+AVC_B=bytes.fromhex('0142c01effe100196742c01eda0280bfe5c044000003000400000300ca3c58ba8001000468ce0fc8')
+HEVC_A=bytes.fromhex('0101600000009000000000003cf000fcfdf8f800000f03200001001840010c01ffff01600000030090000003000003003c959409210001002a42010101600000030090000003000003003ca00a080f16595952930bc05a02000003000200000300321022000100064401c073c189')
+HEVC_B=bytes.fromhex('0101600000009000000000003ff000fcfdf8f800000f03200001001840010c01ffff01600000030090000003000003003f959409210001002b42010101600000030090000003000003003fa005020171f2e595952930bc05a0200000030020000003032122000100064401c073c189')
+VIDEO_A=b'\x00\x00\x00\x03\x65\x88\x84'
+VIDEO_H=b'\x00\x00\x00\x04\x26\x01\xaf\x09'
+
+# A changed AVCDecoderConfigurationRecord must precede its dependent frame and must not raise,
+# even when an old caller still enables detect_format_change.
+b=FLVBridge(detect_format_change=True,allow_raise=lambda:True)
+avc_input=flv(tag(9,0,seq('avc1',AVC_A)),tag(9,0,coded('avc1',VIDEO_A,b'\xff\xff\xfe')),
+              tag(9,40,seq('avc1',AVC_B)),tag(9,40,coded('avc1',VIDEO_A)))
+avc_out=chunked(b,avc_input);avc_tags=parse(avc_out)
+check('AVC configuration replacement stays in one bridge session',b.format_changes==1)
+check('AVC replacement is not classified as a codec switch',b.codec_changes==0 and b.video_codec=='avc1')
+check('both AVC configuration records are emitted in order',
+      [x[2][5:] for x in avc_tags if x[0]==9 and x[2][1:2]==b'\x00']==[AVC_A,AVC_B])
+check('AVC coded bytes and signed CTS pass unchanged',
+      [x[2] for x in avc_tags if x[0]==9 and x[2][1:2]==b'\x01']==
+      [coded('avc1',VIDEO_A,b'\xff\xff\xfe'),coded('avc1',VIDEO_A)])
+check('continuous-source DTS is preserved exactly',[x[1] for x in avc_tags]==[0,0,40,40])
+
+# A complete avcC may itself contain accumulated arrays. Preserve the record as a unit rather
+# than trying to append old records with potentially conflicting parameter-set IDs.
+sps=(b'\x67\x64\x00\x1f\xac',b'\x67\x64\x00\x1f\xad')
+pps=(b'\x68\xee\x3c\x80',b'\x68\xee\x3c\x81')
+MULTI_AVC=b'\x01\x64\x00\x1f\xff\xe2'+b''.join(len(x).to_bytes(2,'big')+x for x in sps)+b'\x02'+b''.join(len(x).to_bytes(2,'big')+x for x in pps)
+multi=parse(FLVBridge().feed(flv(tag(9,0,seq('avc1',MULTI_AVC)))))
+check('multi-SPS/PPS AVC record is preserved whole',multi[0][2][5:]==MULTI_AVC)
+
+# TikTok's legacy HEVC convention is translated tag-for-tag to Enhanced RTMP hvc1.
+bh=FLVBridge(detect_format_change=True)
+h_in=flv(tag(9,0,seq('hvc1',HEVC_A)),
+         tag(9,1,coded('hvc1',VIDEO_H,b'\xff\xff\xfd',frame=2)),
+         tag(9,40,seq('hvc1',HEVC_B)),tag(9,41,coded('hvc1',VIDEO_H,frame=1)))
+h_out=chunked(bh,h_in);h_tags=parse(h_out)
+check('legacy HEVC records are monitored without interruption',bh.format_changes==1 and bh.codec_changes==0)
+check('legacy HEVC SequenceStart becomes Enhanced RTMP hvc1',
+      [x[2] for x in h_tags if x[0]==9 and (x[2][0]&15)==0]==[b'\x90hvc1'+HEVC_A,b'\x90hvc1'+HEVC_B])
+check('legacy HEVC coded payload and CTS are byte-identical after envelope rewrite',
+      [x[2] for x in h_tags if x[0]==9 and (x[2][0]&15)==1]==
+      [b'\xa1hvc1\xff\xff\xfd'+VIDEO_H,b'\x91hvc1\x00\x00\x00'+VIDEO_H])
+check('all legacy HEVC video tags were converted',bh.converted_tags==4)
+
+# Already-enhanced hvc1 must not be rewritten at all.
+eh_seq=seq('hvc1',HEVC_A,legacy=False);eh_frame=coded('hvc1',VIDEO_H,b'\x00\x00\x07',legacy=False)
+eh=parse(FLVBridge().feed(flv(tag(9,0,eh_seq),tag(9,1,eh_frame))))
+check('already-enhanced hvc1 bodies pass unchanged',[x[2] for x in eh]==[eh_seq,eh_frame])
+
+# Reattach suppresses only an identical startup record and preserves timestamp continuity.
+br=FLVBridge();first=br.feed(flv(tag(9,100,seq('avc1',AVC_A)),tag(9,140,coded('avc1',VIDEO_A))))
+last=br.last_out_ts;br.reconnect()
+second=br.feed(flv(tag(18,0,b'metadata'),tag(9,0,seq('avc1',AVC_A)),tag(9,40,coded('avc1',VIDEO_A))))
+joined=parse(first+second)
+check('reattach drops second FLV header and startup metadata',len(second)>0 and not second.startswith(b'FLV') and all(x[0]!=18 for x in joined))
+check('reattach drops only identical startup decoder record',sum(1 for x in joined if x[0]==9 and x[2][1:2]==b'\x00')==1)
+check('reattach shifts DTS once while preserving valid equal timestamps',
+      br.last_out_ts>last and all(a[1]<=z[1] for a,z in zip(joined,joined[1:])))
+
+bc=FLVBridge();part1=bc.feed(flv(tag(9,0,seq('avc1',AVC_A)),tag(9,20,coded('avc1',VIDEO_A))))
+bc.reconnect();part2=bc.feed(flv(tag(9,0,seq('avc1',AVC_B)),tag(9,20,coded('avc1',VIDEO_A))))
+changed=parse(part1+part2)
+check('reattach never suppresses a changed decoder record',
+      [x[2][5:] for x in changed if x[0]==9 and x[2][1:2]==b'\x00']==[AVC_A,AVC_B])
+check('changed reattach remains on one FLV byte stream',not part2.startswith(b'FLV') and bc.format_changes==1)
+
+# The byte bridge can represent a FourCC transition without raising or closing. FFmpeg 7 creates
+# a new late AVStream for such a transition, so production source selection still pins one codec;
+# same-codec decoder-record replacement above is the fully verified path.
+bs=FLVBridge(detect_format_change=True)
+switch=bs.feed(flv(tag(9,0,seq('avc1',AVC_A)),tag(9,1,coded('avc1',VIDEO_A)),
+                   tag(9,40,seq('hvc1',HEVC_A,legacy=False)),tag(9,41,coded('hvc1',VIDEO_H,legacy=False))))
+switch_tags=parse(switch)
+check('AVC to HEVC transition does not raise or truncate bridge output',len(switch_tags)==4)
+check('codec transition is separately observable',bs.format_changes==1 and bs.codec_changes==1 and bs.video_codec=='hvc1')
+
+try:
+    FLVBridge().feed(flv(tag(9,0,b'\x90hvc1')))
+    truncated=False
+except ValueError:
+    truncated=True
+check('truncated Enhanced SequenceStart fails in a controlled way',truncated)
+
+# FFmpeg 7 is the real outbound middle layer. If available, prove its FLV demux/mux pair writes
+# replacement AVC and HEVC configuration records instead of fixing extradata at startup.
+ff=os.environ.get('FFMPEG_PATH') or shutil.which('ffmpeg')
+if ff and pathlib.Path(ff).is_file():
+    with tempfile.TemporaryDirectory() as td:
+        td=pathlib.Path(td)
+        fixtures=(
+            ('avc',flv(tag(9,0,seq('avc1',AVC_A)),tag(9,1,coded('avc1',VIDEO_A,frame=1)),
+                       tag(9,40,seq('avc1',AVC_B)),tag(9,41,coded('avc1',VIDEO_A,frame=1))),[AVC_A,AVC_B]),
+            ('hevc',flv(tag(9,0,seq('hvc1',HEVC_A,legacy=False)),tag(9,1,coded('hvc1',VIDEO_H,legacy=False,frame=1)),
+                        tag(9,40,seq('hvc1',HEVC_B,legacy=False)),tag(9,41,coded('hvc1',VIDEO_H,legacy=False,frame=1))),[HEVC_A,HEVC_B]),
+        )
+        for name,data,expected in fixtures:
+            src=td/(name+'.flv');dst=td/(name+'-out.flv');src.write_bytes(data)
+            run=subprocess.run([ff,'-y','-hide_banner','-loglevel','error','-i',str(src),
+                '-map','0:v:0','-c:v','copy','-flvflags','no_duration_filesize','-f','flv',str(dst)],
+                stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=20)
+            bodies=[x[2] for x in parse(dst.read_bytes()) if x[0]==9] if run.returncode==0 and dst.exists() else []
+            configs=[]
+            for body in bodies:
+                if body[0]&0x80 and (body[0]&15)==0:configs.append(body[5:])
+                elif len(body)>5 and (body[0]&15)==7 and body[1]==0:configs.append(body[5:])
+            check('FFmpeg copy re-emits both %s decoder records'%name,run.returncode==0 and configs==expected,
+                  run.stderr.decode(errors='replace')[-300:])
+            units=[]
+            for body in bodies:
+                if name=='avc' and len(body)>5 and not(body[0]&0x80) and body[1]==1:
+                    units.append(body[5:])
+                elif name=='hevc' and len(body)>5 and body[0]&0x80:
+                    if (body[0]&15)==1 and len(body)>=8:units.append(body[8:])
+                    elif (body[0]&15)==3:units.append(body[5:])
+            payload=VIDEO_A if name=='avc' else VIDEO_H
+            check('FFmpeg copy preserves %s encoded access units byte-for-byte'%name,units==[payload,payload])
+else:
+    print('SKIP  FFmpeg decoder-record remux checks (ffmpeg unavailable)')
+
+print('\n%d passed, %d failed'%(passed,failed))
+sys.exit(1 if failed else 0)

@@ -1,42 +1,40 @@
-"""Streaming legacy HEVC FLV (codec-id 12) -> Enhanced FLV hvc1.
-Only tag headers/container fields are changed. Encoded video payload, CTS and DTS
-are preserved. H.264 and already-enhanced FLV tags pass through unchanged.
-No whole-recording buffering, decoding, rescaling or frame-rate conversion.
+"""Byte-only FLV bridge for uninterrupted H.264/HEVC stream copy.
 
-Extra guard for YouTube ingestion:
-FormatChanged is raised the moment a *different* video decoder configuration
-record (AVCDecoderConfigurationRecord / HEVCDecoderConfigurationRecord, i.e.
-SPS/PPS or VPS/SPS/PPS) shows up in the middle of a session. That is exactly
-what a phone does when the layout changes (solo <-> PK round) or when the
-encoder restarts after the app was backgrounded and resumed.
+Legacy HEVC FLV codec-id 12 tags are rewritten to Enhanced RTMP ``hvc1``;
+H.264 and already-enhanced tags otherwise pass through. Encoded access units,
+keyframe flags and composition offsets are untouched. Continuous-source DTS is
+preserved; reconnect applies only one constant offset to keep the timeline open.
 
-Why it matters: `ffmpeg -c:v copy` cannot detect an input parameter change, so
-it silently forwards the new frames while the FLV it already sent to YouTube
-declares the old width/height in onMetaData and in the first sequence header.
-YouTube then stretches/re-locks the picture -> fast zoom in-out, stutter,
-a long "repeated clip", freeze, black flash. The caller restarts the sender on
-this exception; the fresh RTMPS session re-declares the new size cleanly
-(a ~1-3 s gap instead of minutes of broken video).
+A replacement AVCDecoderConfigurationRecord (SPS/PPS) or
+HEVCDecoderConfigurationRecord (VPS/SPS/PPS) is deliberately emitted in the
+same stream before the following coded frame. FFmpeg's FLV demuxer transports a
+replacement as ``AV_PKT_DATA_NEW_EXTRADATA`` and its FLV muxer writes another
+sequence header, so restarting FFmpeg/RTMPS would be both unnecessary and
+viewer-visible. The complete newest record is authoritative; combining old and
+new parameter sets can leave conflicting parameter-set IDs and is not done.
 
-This is pure byte inspection of tag headers: no decoding, no re-encoding, no
-rescaling, so the original picture quality and the original source are untouched.
+``reconnect()`` splices a refreshed TikTok HTTP-FLV into the existing FFmpeg
+stdin: it removes the second file header and startup metadata, suppresses only
+the redundant startup decoder record, and shifts DTS monotonically. A genuinely
+new decoder record is never suppressed.
 
-Reconnect (same FFmpeg stdin): a new TikTok FLV starts with a file header and
-timestamps that reset to 0. Emitting either into a live copy session is what
-kills the YouTube ingest (Non-monotonous DTS / second FLV signature). reconnect()
-drops the second file header, skips a duplicate sequence header and script tag,
-and shifts tag timestamps so DTS stays strictly increasing.
+References:
+- Enhanced RTMP v2, ExVideoTagHeader/SequenceStart/CodedFrames (Veovera VSO)
+- FFmpeg 7.1 ``flvdec.c``/``flvenc.c`` NEW_EXTRADATA handling
+- GStreamer bugs 797255/797256 (stream headers/caps changes in streamable FLV)
 """
 class FormatChanged(Exception):
-    """Source video decoder configuration changed mid-stream."""
+    """Compatibility name; decoder-configuration changes no longer raise it."""
 
 def _video_signature(body):
-    """Fingerprint of a video sequence header, or None if `body` is not one."""
+    """Return ``FourCC + decoder config`` for a video SequenceStart, else None."""
     if not body:return None
     if body[0]&0x80:                                    # Enhanced RTMP
-        if body[0]&0x0F:return None                     # PacketType 0 == sequence header
-        return bytes(body[1:5])+body[5:]                # FourCC + decoder config record
+        if body[0]&0x0F:return None                     # PacketType 0 == SequenceStart
+        if len(body)<6:raise ValueError('Truncated Enhanced RTMP sequence header')
+        return bytes(body[1:5])+body[5:]
     if (body[0]&15)==7 and len(body)>1 and body[1]==0:  # legacy AVC sequence header
+        if len(body)<6:raise ValueError('Truncated AVC sequence header')
         return b'avc1'+body[5:]
     return None
 
@@ -52,17 +50,17 @@ def _set_tag_ts(header, ts):
 
 
 class FLVBridge:
-    def __init__(self,detect_format_change=True,allow_raise=None):
-        """allow_raise: optional callback consulted before tearing the session down.
+    def __init__(self,detect_format_change=False,allow_raise=None):
+        """Create a streaming bridge.
 
-        Without it a single mid-session reconfiguration raised on every following tag: the
-        sender died, reconnected, saw the same new signature, died again — which is how a PK
-        round turned into a minute of black screen instead of one 1-2 s gap.
+        ``detect_format_change`` and ``allow_raise`` remain accepted for callers from older
+        releases, but are intentionally non-operative: decoder-record replacement is a normal
+        streamable-FLV event and must not tear down the publisher.
         """
         self.buffer=bytearray();self.header_done=False;self.converted_tags=0
-        self.detect_format_change=detect_format_change
+        self.detect_format_change=bool(detect_format_change)  # compatibility/observability only
         self.allow_raise=allow_raise
-        self.video_cfg=None;self.format_changes=0
+        self.video_cfg=None;self.video_codec=None;self.format_changes=0;self.codec_changes=0
         self.skip_file_header=False
         self.skip_script=False
         self.skip_same_cfg=False
@@ -72,7 +70,8 @@ class FLVBridge:
     def reconnect(self):
         """Prepare to splice a new TikTok FLV into the same FFmpeg stdin.
 
-        Does not reset video_cfg: a real layout change still raises FormatChanged.
+        ``video_cfg`` stays live so an identical startup record can be omitted while a changed
+        record is forwarded through the already-open publisher.
         """
         self.buffer=bytearray()
         self.header_done=False
@@ -115,26 +114,29 @@ class FLVBridge:
             if kind==9:
                 signature=_video_signature(body)
                 if signature is not None:
-                    if self.video_cfg is None:self.video_cfg=signature
-                    elif signature!=self.video_cfg:
+                    previous=self.video_cfg
+                    changed=previous is not None and signature!=previous
+                    if changed:
                         self.format_changes+=1
-                        # Always remember the new configuration, but only interrupt the push when
-                        # the caller allows it: one deliberate reconnect per actual change.
-                        self.video_cfg=signature
-                        if self.detect_format_change and (self.allow_raise is None or self.allow_raise()):
-                            raise FormatChanged('video decoder configuration changed mid-stream')
-                    elif self.skip_same_cfg:
-                        offset+=total
-                        continue
+                        if signature[:4]!=previous[:4]:self.codec_changes+=1
+                    self.video_cfg=signature
+                    self.video_codec=signature[:4].decode('ascii','replace')
+                    # Only the first identical record after reconnect is redundant. A changed
+                    # record is emitted now, before any dependent coded frame in this input.
+                    if self.skip_same_cfg:
+                        self.skip_same_cfg=False
+                        if previous is not None and not changed:
+                            offset+=total
+                            continue
             raw_ts=_tag_ts(header)
             if self.ts_bias_pending:
                 self.ts_bias=(self.last_out_ts or 0)+40-raw_ts
                 self.ts_bias_pending=False
             out_ts=raw_ts+self.ts_bias
-            if self.last_out_ts is not None and out_ts<=self.last_out_ts:
-                out_ts=self.last_out_ts+1
             _set_tag_ts(header, out_ts)
-            self.last_out_ts=out_ts
+            # Equal DTS across audio/video (or config/frame) is valid and must not be rewritten.
+            # Only reconnect() adds one constant bias; last_out_ts tracks the emitted maximum.
+            self.last_out_ts=out_ts if self.last_out_ts is None else max(self.last_out_ts,out_ts)
             header[1:4]=len(body).to_bytes(3,'big')
             output.extend(header);output.extend(body);output.extend((11+len(body)).to_bytes(4,'big'))
             offset+=total

@@ -8,7 +8,6 @@ from zoneinfo import ZoneInfo
 from urllib.parse import urlparse
 from curl_cffi import requests
 from relay import RelayStartError, Sender, SourceStalled, source_http_headers
-from flv_bridge import FormatChanged
 import inspect
 
 from youtube_api import GoogleAPI, Journal, APIError
@@ -152,8 +151,8 @@ class ManagedYouTube:
         """Renditions the relay may use, best first.
 
         Two hard rules, both learned from the live source of this Space:
-        1. the h265-only renditions are useless in copy mode (ffprobe cannot even open them),
-           so when the policy can copy we prefer the H.264 rendition of the same size;
+        1. H.264 remains the compatibility preference when the same useful resolution exists;
+           HEVC is nevertheless relayable through Enhanced RTMP hvc1 without re-encoding.
         2. the list is not truncated to one item — a TikTok rendition URL is signed and expires
            before the broadcast ends, and the next rendition must be reachable in the same tick.
         """
@@ -172,16 +171,10 @@ class ManagedYouTube:
                     try:w=int(c.get('width') or 0);h=int(c.get('height') or 0)
                     except (TypeError,ValueError):w=h=0
                     return min(w,h) if w and h else 0
-                # Copy 720-class+ H264 (low CPU, four publishers). Origin HEVC only
-                # when a transcode slot is free. Never prefer 640p H264 (Studio black).
+                # Prefer 720-class+ AVC for widest player compatibility. HEVC remains a valid
+                # Enhanced-RTMP copy fallback when no useful AVC rendition exists.
                 decent=[c for c in h264 if _short(c)>=720]
-                try:
-                    lights_full=not hub.light_available()
-                except Exception:
-                    lights_full=False
-                if lights_full and (decent or h264):
-                    supported=decent or h264
-                elif decent:
+                if decent:
                     supported=decent
             out=supported
         else:
@@ -850,7 +843,6 @@ class ManagedYouTube:
         failure, refresh the ranked sources when a signed URL has expired, and reconnect at
         once when the source resolution changed. Exponential backoff replaces the fixed 15s
         loop so a persistent fault stops hammering TikTok and YouTube."""
-        restart_at=0.0
         while not stop.is_set() and not self.shutdown.is_set():
             try:
                 try:obs=self._observe(user, allow_hold=user not in self._skip_hold)
@@ -923,7 +915,8 @@ class ManagedYouTube:
                     destination = self.destinations.get(user) or destination
                     try:
                         self.log(user,'[RELAY] @%s starting (%s)'%(user,self._source_brief(candidate)))
-                        if sender.send(user,candidate,destination,stop, refresh=lambda: self._refresh_flv(user)):
+                        if sender.send(user,candidate,destination,stop,
+                                       refresh=lambda c=candidate: self._refresh_flv(user,c)):
                             sent=True
                             self._rendition_pin[user]=_pin(candidate)
                             sender.lock_gold(candidate)
@@ -956,17 +949,6 @@ class ManagedYouTube:
                         self._skip_probe_once[user]=True
                         self.retry[user]=self.retry_min
                         break
-                    except FormatChanged:
-                        prev=sender.current_candidate or candidate or {}
-                        sender.note_format_change()
-                        sender.lock_gold(prev)
-                        sender.request_sticky('matchgop', user, 'PK/layout size change — keep YouTube canvas')
-                        self._sender_sticky[user]='matchgop'
-                        gw,gh=int(getattr(sender,'_gop_w',0) or 0), int(getattr(sender,'_gop_h',0) or 0)
-                        if gw>=16 and gh>=16:
-                            self._sender_gop[user]=(gw,gh)
-                        self.log(user,'تغيرت أبعاد المصدر (جولة PK رباعية)؛ نثبت matchgop على نفس حدث يوتيوب')
-                        restart_at=time.monotonic();sent=True;break
                     except Exception as e:
                         self.log(user,'تعثر إرسال الفيديو؛ نفس الحدث سيُستخدم — '+self.safe_error(e)[:160])
                     if sent or getattr(sender,'last_failure_side','') == 'output':break
@@ -981,8 +963,6 @@ class ManagedYouTube:
                     sender.wait_until(lambda:sender.alive(),stop)
                     self.retry[user]=self.retry_min
             except Exception as e:self.log(user,'تعذر تحديث مصدر الإرسال؛ لا ننشئ حدثًا إضافيًا — '+self.safe_error(e)[:160])
-            # Skip the idle wait right after a resolution change; otherwise keep polling.
-            if restart_at and time.monotonic()-restart_at<30:restart_at=0.0;continue
             gap=float(getattr(sender,'last_source_gap',0) or 0)
             output_side=getattr(sender,'last_failure_side','') == 'output'
             wait=0.5 if gap>=8 and not output_side else self._backoff(user)
@@ -1164,17 +1144,24 @@ class ManagedYouTube:
         return '|'.join([str(c.get('quality_name') or ''), str(c.get('media') or ''),
                          str(c.get('codec') or ''), str(c.get('resolution') or '')])
     @staticmethod
+    def _codec_family(c):
+        text=(str((c or {}).get('codec') or '')+' '+str((c or {}).get('label') or '')).lower()
+        if any(x in text for x in ('h265','hevc','hvc1','265')):return 'h265'
+        if any(x in text for x in ('h264','avc','264')):return 'h264'
+        return ''
+    @staticmethod
     def _source_brief(c):
         return str(c.get('brief') or c.get('label') or 'source')
     def mark_unstable(self,user,candidate,why=''):
         key=self._source_key(candidate)
         self._unstable.setdefault(user,set()).add(key)
         self.log(user,'[SOURCE] @%s source %s unstable%s'%(user,self._source_brief(candidate),(' — '+why) if why else ''))
-    def _refresh_flv(self,user):
-        """Fresh TikTok FLV for splicing into the same FFmpeg stdin. None → caller may tear down.
+    def _refresh_flv(self,user,current=None):
+        """Fresh same-codec FLV for splicing into the existing FFmpeg stdin.
 
-        HLS cannot be spliced into an already-open pipe:0 session. Stale held URLs are
-        why the previous bytes stopped, so hold is skipped.
+        HLS cannot be spliced into ``pipe:0``. FFmpeg 7 models a late AVC↔HEVC change as a new
+        AVStream that an already-open output map cannot add, so refresh may change decoder
+        configuration/resolution but never codec family.
         """
         self._held.pop(user, None)
         self._skip_hold.add(user)
@@ -1185,6 +1172,12 @@ class ManagedYouTube:
         if (obs or {}).get('status')!='live':
             return None
         ordered=self._select_source(user, obs) or []
+        family=self._codec_family(current)
+        if family:
+            ordered=[c for c in ordered if self._codec_family(c)==family]
+            if not ordered:
+                self.log(user,'[SOURCE] لا نُدخل تبدل H.264/H.265 في خريطة FFmpeg مفتوحة؛ ننتظر نفس الترميز')
+                return None
         def _pin(c):
             return '|'.join([str(c.get('quality_name') or c.get('label') or '').strip().lower(),
                              str(c.get('width') or ''), str(c.get('height') or ''),

@@ -388,11 +388,11 @@ yt.journal.change(lambda d: d['events'].pop('bob:1', None))
 df=(ROOT/'Dockerfile').read_text()
 check('Dockerfile stall default 12', 'SOURCE_STALL_TIMEOUT=12' in df and 'YOUTUBE_SOURCE_STALL_SECONDS=12' in df)
 check('Dockerfile concurrent cap 4', 'MAX_CONCURRENT_RELAYS=4' in df and 'YOUTUBE_MAX_EVENTS=4' in df)
-check('Dockerfile forces both measured accounts through matchgop with the headroom preset',
-      'YOUTUBE_LIGHT_MAX=2' in df and
-      'YOUTUBE_FORCE_TRANSCODE_USERS=ahmadbarbooka22,strongarmor' in df and
-      'YOUTUBE_FORCE_TRANSCODE_MODE=matchgop' in df and
-      'YOUTUBE_X264_PRESET=ultrafast' in df)
+check('Dockerfile defaults to byte-copy AVC/Enhanced-HEVC without forced x264',
+      'YOUTUBE_LIGHT_MAX=0' in df and
+      'YOUTUBE_AUTO_TRANSCODE=0' in df and
+      'YOUTUBE_FORCE_TRANSCODE_USERS=' not in df and
+      'YOUTUBE_ENHANCED_RTMP=auto' in df)
 mgr_src=(ROOT/'youtube_manager.py').read_text()
 check('run_manager calls restart_dead_senders', 'restart_dead_senders' in mgr_src.split('def run_manager')[1])
 pump=(ROOT/'relay.py').read_text()
@@ -402,7 +402,11 @@ check('empty FLV chunks do not refresh last', empty_i!=-1 and last_i!=-1 and emp
 td=pump.split('def _teardown')[1].split('def send')[0]
 check('teardown does not stop supervisor Event', 'stop.set()' not in td and "sess['force_stop']" in td)
 check('send keeps FFmpeg via refresh reattach', 'def _try_reattach' in pump and 'def send(self, user, candidate, destination, stop, refresh=None)' in pump)
-check('sender_loop passes refresh callback', 'refresh=lambda: self._refresh_flv(user)' in mgr_src)
+check('sender_loop pins codec family during refresh',
+      'refresh=lambda c=candidate: self._refresh_flv(user,c)' in mgr_src and
+      'def _refresh_flv(self,user,current=None)' in mgr_src)
+check('no runtime caller restarts output on FormatChanged',
+      all('FormatChanged' not in (ROOT/name).read_text() for name in ('app.py','relay.py','youtube_manager.py')))
 from flv_bridge import FLVBridge
 def _flv_avc(ts=0, seq=False, payload=b'\x00'):
     if seq:

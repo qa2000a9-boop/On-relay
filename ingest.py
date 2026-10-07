@@ -6,7 +6,7 @@ import os, threading, time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-APP_VERSION = 'relay-v2.18-headroom'
+APP_VERSION = 'relay-v2.19-config-refresh'
 
 
 def env_rtmp_destination():
@@ -47,19 +47,16 @@ def max_concurrent_relays():
 
 
 def light_max():
-    """How many x264 transcodes cpu-basic can carry. Copy does not count.
+    """Operator opt-in ceiling for legacy x264 fallback; zero disables video re-encoding.
 
-    Measured: two true-CBR veryfast publishers saturated cpu-basic; superfast
-    still reached 99-100% p95 and YouTube reported starvation. The image uses
-    ultrafast for headroom. A third transcode is not a pass. Default 2. Copy
-    slots are separate
-    (MAX_CONCURRENT_RELAYS) so four H264 copies can run while at most two
-    HEVC/PK streams re-encode.
+    The default is deliberately zero: AVC and Enhanced-RTMP HEVC are copied, including decoder
+    configuration replacement. Historical CBR/x264 modes remain available only by explicitly
+    raising this limit.
     """
     try:
-        n = int(str(os.getenv('YOUTUBE_LIGHT_MAX', '2')).strip() or '2')
+        n = int(str(os.getenv('YOUTUBE_LIGHT_MAX', '0')).strip() or '0')
     except (TypeError, ValueError):
-        n = 2
+        n = 0
     return max(0, min(n, 8))
 
 

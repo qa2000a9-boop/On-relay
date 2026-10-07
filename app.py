@@ -441,7 +441,6 @@ def rank_sources(source):
 
 from youtube_manager import ManagedYouTube
 from relay import Sender, SourceStalled, RelayStartError
-from flv_bridge import FormatChanged
 def enabled_accounts():
     with lock:return [u for u,t in tasks.items() if t.get('enabled')]
 youtube=ManagedYouTube(FFMPEG,observe_session,log,enabled_accounts,ROOT/'youtube-api-state.json',headers_for=tiktok_headers)
@@ -539,10 +538,6 @@ def _direct_loop(user, dest, stop):
                     update(user, state='STALLED', last_error='source stalled')
                     log(user,'[SOURCE] @%s trying fallback'%user)
                     continue
-                except FormatChanged:
-                    log(user,'[SOURCE] @%s format changed; reconnect'%user)
-                    sent=True
-                    break
                 except Exception as e:
                     log(user,'[RELAY] @%s error %s'%(user, type(e).__name__))
                     continue

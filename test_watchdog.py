@@ -299,6 +299,8 @@ check('A2: نسخة h264 لا تُعلن hvc1 على حافة الاستقبال
       '-rtmp_enhanced_codecs' not in ' '.join(_s_h264), ' '.join(_s_h264)[:120])
 check('A2: نسخة h265 تُعلن hvc1 (الإعلان لجمهور النسخ المعزّز فعلًا)',
       '-rtmp_enhanced_codecs' in ' '.join(_s_h265), ' '.join(_s_h265)[:120])
+check('A2: HEVC يمر stream-copy ولا يدخل libx264',
+      '-c:v copy' in ' '.join(_s_h265) and 'libx264' not in _s_h265, ' '.join(_s_h265)[:160])
 check('A2: YOUTUBE_ENHANCED_RTMP=off يلغي الإعلان حتى مع h265',
       '-rtmp_enhanced_codecs' not in ' '.join(_s_off), ' '.join(_s_off)[:120])
 check('A2: ملف محلي لا يأخذ خيارات بروتوكول rtmp',

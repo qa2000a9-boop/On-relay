@@ -243,8 +243,8 @@ mgr.observe = lambda u, force=False: {'status': 'offline', 'room_id': '7', 'sour
                                       'nickname': 'n', 'live_title': ''}
 mgr.drive_event(key)
 ev = mgr.journal.read()['events'].get(key)
-check('K: offline ⇒ المرسل يتوقف والحدث يبقى للمراقبة (لا إنهاء ولا تعليق)',
-      (not ev or not ev.get('closing')) and not any(e['sender'].alive() for e in mgr.senders.values()))
+check('K: أول offline لا يغلق الحدث ولا يحذف المشرف (تأكيد قبل الإنهاء)',
+      (not ev or not ev.get('closing')) and key in mgr.senders)
 _dead = time.monotonic() + 8
 while time.monotonic() < _dead and not any('[OFFLINE]' in m or 'TikTok offline' in m for m in logs):
     time.sleep(0.3)

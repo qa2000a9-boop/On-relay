@@ -1,6 +1,6 @@
 # تقرير تدقيق وإصلاح Space `Reoo88/On`
 
-**التاريخ:** 2026-10-06 — **النسخة المدققة قبل الإصلاح:** `9f1a134` — **النسخة الجديدة:** `relay-v2.18-headroom`
+**التاريخ:** 2026-10-07 — **النسخة المنشورة قبل هذا التغيير:** `0a92b5b` — **النسخة الجديدة المرشحة:** `relay-v2.19-config-refresh`
 
 > هذا تقرير تقني وتشغيلي، وليس وعدًا بمنع كل عطل مستقبلي. TikTok وYouTube وHugging Face خدمات خارجية تتغير دون تحكم المشروع؛ الهدف هو منع الأعطال المعروفة، كشف الأعطال الجديدة بسرعة، والتعافي الآمن دون إنشاء أحداث مكررة.
 
@@ -131,28 +131,92 @@
 
 لم تُضف primary/backup أو `tee` في هذه المرحلة: لا يعالج مسار احتياطي نقص البيانات إذا كانت النسختان من المرمّز نفسه ناقصتين، كما أن نشره من دون تحقق metadata واختبار موارد سيزيد التعقيد والمخاطر بلا دليل سببي.
 
+### 3.10 تمرير تغيير سجل المفكك بلا قطع جلسة RTMPS
+
+#### سبب الانقطاع في الشيفرة السابقة
+
+كان `FLVBridge` يلتقط كل `AVCDecoderConfigurationRecord` و`HEVCDecoderConfigurationRecord`، ثم يقارن البايتات بالسجل الأول. عند اختلاف SPS/PPS أو VPS/SPS/PPS كان يرمي `FormatChanged` **قبل** إخراج الوسم الجديد. يلتقط المدير الاستثناء، يغلق stdin وFFmpeg، ثم ينتقل إلى `matchgop/x264`. هذه ليست معالجة داخل الجلسة؛ إنها قطع ناشر RTMPS ظاهر للمشاهد، وهي تفسر الوميض/السواد عند PK أو عودة الهاتف من الخلفية.
+
+الإصلاح المرشح يزيل هذا المسار كاملًا من `relay.py` و`youtube_manager.py`:
+
+1. يسجل الجسر عدد تغييرات decoder config ونوع FourCC للمراقبة فقط.
+2. يخرج سجل التهيئة الجديد كاملًا في ترتيبه الأصلي، ثم الإطار المشفر التالي، عبر stdin وFFmpeg وجلسة RTMPS المفتوحة نفسها.
+3. لا يرمي `FormatChanged` حتى لو أنشأه مستدعٍ قديم بـ`detect_format_change=True`؛ بقي اسم الاستثناء للتوافق فقط ولا يوجد مستدعٍ إنتاجي له.
+4. عند تجديد HTTP-FLV، يحذف رأس الملف الثاني وmetadata البدئية، ويحذف **فقط** نسخة startup المطابقة للسجل السابق. إذا اختلف السجل فلا يُحذف.
+5. يحول HEVC القديم ذي CodecID=12 إلى Enhanced RTMP: `SequenceStart=0`، و`CodedFrames=1` مع CTS الموقّع نفسه، و`SequenceEnd=2`، وFourCC=`hvc1`. لا يلمس access unit أو keyframe flag أو DTS/CTS.
+
+#### لماذا لا نجمع SPS/PPS قديمًا وجديدًا عشوائيًا؟
+
+كل سجل `avcC` يسمح أصلًا بعدة SPS/PPS، وكل `hvcC` يسمح بمصفوفات متعددة من VPS/SPS/PPS. الجسر يحفظ **السجل الكامل** كما جاء، واختبار مخصص يثبت عدم إسقاط السجلات المتعددة. أما ضم سجلين تاريخيين فقد يضع نسختين مختلفتين تحملان parameter-set ID نفسه داخل config واحد؛ عندها لا يوجد اختيار حتمي للمفكك وقد نصنع المشكلة التي نحاول حلها. المراجع العملية (`rtmp-rs` وFFmpeg/GStreamer) تنقل config الجديد؛ لا تبني اتحادًا تراكميًا غير محدود. لذلك آخر سجل كامل هو المرجع، مع بقاء access units كما هي.
+
+#### إثبات المسار عبر FFmpeg لا الجسر وحده
+
+القول إن الجسر كتب SequenceStart لا يكفي لأن FFmpeg يقع بينه وبين YouTube. مصدر FFmpeg 7.1 يبين الآتي:
+
+- `flvdec.c` يضع سجلًا لاحقًا في `AV_PKT_DATA_NEW_EXTRADATA` على الحزمة التالية.
+- `flvenc.c` يقارن هذا side-data بـextradata الحالي، ثم يستدعي `flv_write_codec_header()` عند الاختلاف قبل كتابة الحزمة.
+
+أضيف `test_flv_bridge.py` بfixtures حتمية لا تحتاج شبكة. اختباره الحقيقي مع FFmpeg 7 يمرر سجلين مختلفين لكل من AVC وHEVC عبر `-c:v copy`، ثم يفك وسوم FLV الناتجة ويتحقق من وجود السجلين بالبايت والترتيب. ويختبر أيضًا chunk boundaries، CTS سالبًا، HEVC القديم والمعزز، تعدد SPS/PPS داخل avcC، reconnect مع DTS متزايد، وسجلًا معززًا مبتورًا يفشل بشكل مضبوط.
+
+#### حدود تبدل H.264 ↔ H.265
+
+تبدل decoder config داخل codec واحد ليس كتبدل codec. fixture قسري AVC→HEVC أثبت:
+
+- `FLVBridge` يستطيع تمثيل FourCC الجديد ولا يرمي استثناء ولا يقتطع الوسوم.
+- FFmpeg 7 يرى HEVC اللاحق كـ`New video stream` جديد، بينما أمر النشر فتح خريطة `-map 0:v:0` ورأس خرج واحدًا قبل ظهور ذلك stream. لذلك لا ينتقل خرج الفيديو المفتوح إلى codec الجديد.
+
+Enhanced RTMP v2 يعرّف multitrack، لكن ذلك لا يجعل track واحدًا يغير codec تلقائيًا، ولا يثبت أن YouTube سيختار track جديدًا في منتصف البث. كما أن `rtmp-rs 0.6.0` ليس دالة Python بديلة: parser فيه يثبت envelope `0x90 + hvc1 + config`، لكن `RtmpPublisher` العام في هذه النسخة يرسل الصوت فقط. دمجه يحتاج ناشرًا جديدًا واختبارات RTMPS/YouTube، وهو تغيير معماري أكبر لا يجوز إخفاؤه داخل «إصلاح صغير».
+
+لذلك إعادة توصيل URL تثبت codec family نفسه، لكنها تسمح بتبدل المقاس/profile/config داخله. إذا لم يعد TikTok يقدم codec نفسه، لا تُغذى خريطة FFmpeg ببايتات ستُسقط بصمت. دعم switch كامل مستقبلًا يتطلب واحدًا من:
+
+- ناشر RTMP tag-level يحافظ على الاتصال ويرسل audio/video messages مباشرة مع تفاوض Enhanced RTMP؛ أو
+- FFmpeg حديثًا ومسار multitrack مُعلنًا منذ البداية، مع fixture وقياس قبول YouTube وانتقال المشغل.
+
+لا يدّعي هذا الإصلاح أن أيًا منهما مثبت.
+
+#### وضع التشغيل الافتراضي
+
+أزيل فرض `matchgop` عن `ahmadbarbooka22,strongarmor`. أصبحت القيم الافتراضية:
+
+- `YOUTUBE_LIGHT_MAX=0`
+- `YOUTUBE_AUTO_TRANSCODE=0`
+- `YOUTUBE_ENHANCED_RTMP=auto`
+- لا `YOUTUBE_FORCE_TRANSCODE_USERS`
+
+أي أن فيديو H.264 ينسخ، وفيديو H.265 ينسخ مع إعلان `hvc1`، ولا يوجد فك/scale/x264 في هذا الإصلاح. يبقى AAC normalization منفصلًا ولا يغيّر إطارات الفيديو. مسار x264 التاريخي ما زال في المصدر كخيار يدوي فقط؛ رفع `YOUTUBE_LIGHT_MAX` هو opt-in صريح.
+
+#### المراجع التي حُكم بها
+
+- Enhanced RTMP v2 الرسمي: <https://veovera.org/docs/enhanced/enhanced-rtmp-v2.pdf>
+- FFmpeg 7.1 FLV demux/mux: <https://github.com/FFmpeg/FFmpeg/blob/n7.1.1/libavformat/flvdec.c> و<https://github.com/FFmpeg/FFmpeg/blob/n7.1.1/libavformat/flvenc.c>
+- GStreamer 797255 (اقتراح إعادة stream headers، أُغلق obsolete) و797256 (التغيير المدمج الذي يسمح بتغير codec-data بعد بدء streamable FLV): <https://bugzilla.gnome.org/show_bug.cgi?id=797255> و<https://bugzilla.gnome.org/show_bug.cgi?id=797256>
+- `rtmp-rs 0.6.0`: <https://docs.rs/crate/rtmp-rs/latest/source/src/media/enhanced_video.rs> وpublisher: <https://docs.rs/crate/rtmp-rs/latest/source/src/client/publisher.rs>
+- إعدادات YouTube الحالية تسرد H.264 وH.265 وAV1 مع RTMP/RTMPS: <https://support.google.com/youtube/answer/2853702?hl=en>
+- صفحة `py-restream` تعلن bypass/stream-copy، لكن مستودع GitLab المشار إليه صار يطلب تسجيل دخول؛ لذلك لم يُستعمل كمصدر لسلوك تغيير config: <https://hub.docker.com/r/nqdev/py-restream>
+
 ## 4. سياسة أقل ترميز ممكن
 
-السياسة الصحيحة ليست «منع الترميز دائمًا»، بل:
+سياسة هذه النسخة هي منع **إعادة ترميز الفيديو** افتراضيًا:
 
-1. H.264/FLV صالح ومستقر → `copy` بلا x264.
-2. HEVC أو تبدل مقاس/PK أو تشخيص YouTube مثل `gopSizeLong/noData` → `matchgop` عند الحاجة.
-3. `YOUTUBE_LIGHT_MAX=2` → تحويلان x264 كحد أقصى للحسابين المقاسين؛ `veryfast` أشبع المورد و`superfast` بقي عند p95 ‏99–100%، لذلك يستخدمان `ultrafast` ولا يسمحان بتحويل ثالث.
-4. `MAX_CONCURRENT_RELAYS=4` و`YOUTUBE_MAX_EVENTS=4` → أربعة ناشرين كحد أعلى، مع افتراض أن أغلبهم copy.
-5. إذا استمر CPU فوق 85% ثلاث دقائق أو كثرت مصادر HEVC، خفض الحدين إلى 2 بدل خفض الجودة عشوائيًا.
+1. H.264/FLV → `copy`، مع تمرير avcC الجديد في الجلسة نفسها.
+2. HEVC/FLV → تحويل غلاف CodecID=12 عند الحاجة إلى Enhanced RTMP `hvc1` ثم `copy`، مع تمرير hvcC الجديد.
+3. لا يُستخدم تغير المقاس/PK سببًا لـx264 أو لإغلاق الناشر.
+4. `YOUTUBE_LIGHT_MAX=0` و`YOUTUBE_AUTO_TRANSCODE=0` يمنعان كل fallback فيديو تلقائي. رفع الحد خيار مشغل صريح لمسار تاريخي خارج هذا الإصلاح.
+5. `MAX_CONCURRENT_RELAYS=4` و`YOUTUBE_MAX_EVENTS=4` يبقيان سقف أربعة ناشرين؛ يجب خفضهما إذا أثبتت الشبكة/ذاكرة الحافة عكس ذلك، لا بسبب x264 الذي لم يعد يعمل افتراضيًا.
 
-لا يُنصح بإجبار `copy` لمصدر HEVC فقط لتوفير CPU؛ YouTube يوثق أن H.264 هو الترميز المدعوم في تشخيص `videoCodec`، وأن `gopSizeLong` يسبب buffering. التحويل المقيد لمصدر غير صالح أفضل من بث قليل CPU لكنه غير قابل للمشاهدة.
+YouTube يسرد H.265 ضمن codecs المقبولة حاليًا لـRTMP/RTMPS، لكن نجاح المواصفة لا يغني عن اختبار الحدث الحقيقي. لذلك لا يُنشر الادعاء النهائي «اختفى السواد» قبل اختبار PK والخلفية والإشعارات على `ahmadbarbooka22` ومراقبة YouTube health والمشاهد الفعلي.
 
 ## 5. اختبارات حقيقية ومحاكاة واقعية
 
-نفذ `verify.sh` بعد الإصلاح النهائي، والنتيجة **289/289** فحصًا ناجحًا:
+نفذ `verify.sh` بعد إصلاح config passthrough، والنتيجة **314/314** فحصًا ناجحًا:
 
 - فحص بنيوي واحد يؤكد غياب التسجيل وواجهة تنزيل الفيديو.
 - 25 فحص تزامن وعزل حسابات.
-- 28 regression للدخول والخصوصية وحدود الكوكي وفصل عطل RTMPS عن جوع المصدر والتحويل المستهدف.
-- 82 فحص relay/API/UI، منها قبول شكل HLS النصي الحالي وتثبيت إعداد الحساب المقاس في صورة التشغيل.
+- 28 regression للدخول والخصوصية وحدود الكوكي وفصل عطل RTMPS عن جوع المصدر.
+- 83 فحص relay/API/UI، ومنها غياب أي runtime caller لـ`FormatChanged` وافتراضات Docker الخاصة بالنسخ.
+- 23 فحصًا جديدًا خاصًا بـFLVBridge: AVC/HEVC، CTS/DTS، reconnect، multi-SPS/PPS، transition مرصود، وتمرير FFmpeg الحقيقي للسجلين ولـaccess units بالبايت.
 - 40 فحص completion، منها FFmpeg حقيقي ومقارنة مهلات الصمت 12/30/45 ثانية.
-- 37 فحص watchdog بشبكة HTTP محلية وFFmpeg حقيقي، بما في ذلك الصمت، الإغلاق، cleanup، وعدم تسريب الروابط، وفرض CBR الحقيقي بلا CRF متعارض.
+- 38 فحص watchdog بشبكة HTTP محلية وFFmpeg حقيقي، ومنها أن HEVC يستخدم `-c:v copy` ولا يدخل `libx264`.
 - 76 فحص lifecycle، منها source stall → cleanup → re-observe → session جديدة، استئناف حدث YouTube نفسه، حدود التزامن، 403، offline، HLS fallback، وعدم تراكم العمليات.
 
 فحوص إضافية:
@@ -173,13 +237,14 @@
 |---|---:|---|
 | `MAX_CONCURRENT_RELAYS` | `4` | يمنع عدد عمليات غير محدود |
 | `YOUTUBE_MAX_EVENTS` | `4` | يطابق سقف الناشرين |
-| `YOUTUBE_LIGHT_MAX` | `2` | يسمح بتحويل الحسابين المقاسين مع `ultrafast` ويمنع تحويلًا ثالثًا؛ الإعدادان الأبطأ أشبعا CPU |
-| `YOUTUBE_FORCE_TRANSCODE_USERS` | `ahmadbarbooka22,strongarmor` | كلاهما أظهر رفض خرج بعد copy؛ التثبيت من أول إطار يمنع دورات التجربة أمام المشاهد |
-| `YOUTUBE_FORCE_TRANSCODE_MODE` | `matchgop` | H.264/AAC/GOP ثابت مع إبقاء مقاس هذا الحدث مقفولًا |
-| `YOUTUBE_X264_PRESET` | `ultrafast` | يوفر headroom؛ `superfast` بقي عند p95 ‏99–100% وأعاد إنذار جوع الفيديو |
+| `YOUTUBE_LIGHT_MAX` | `0` | يعطل إعادة ترميز الفيديو؛ لا يرفع إلا كـopt-in خارج إصلاح config passthrough |
+| `YOUTUBE_AUTO_TRANSCODE` | `0` | يمنع fallback تلقائيًا إلى x264 عند تغير المصدر |
+| `YOUTUBE_FORCE_TRANSCODE_USERS` | احذف المتغير | لا يُجبر أحمد أو Strong على `matchgop` |
+| `YOUTUBE_ENHANCED_RTMP` | `auto` | يعلن `hvc1` فقط عندما يكون payload المنسوخ HEVC، ولا يعلنه كذبًا على H.264 |
+| `YOUTUBE_VIDEO_MODE` | `original` | يبقي H.264 وH.265 ضمن المرشحين؛ يفضل H.264 مفيدًا عند وجوده ويقبل HEVC عند غيابه |
 | `YOUTUBE_DAILY_BUDGET` | اترك القيمة الحالية المدروسة | منع استنزاف API |
 
-القيمة `0` تعني بلا سقف وتتقدم على Dockerfile؛ لذلك يجب ألا تبقى في Settings حتى لو كان Dockerfile يقول 4.
+في سقفي الناشرين/الأحداث تعني `0` بلا سقف، فلا تضعها بدل `4`. أما `YOUTUBE_LIGHT_MAX=0` فمعناه المقصود **صفر عمليات x264**. Variables في الـSpace تتقدم على Dockerfile، لذا يجب حذف القيم القديمة `2` وقائمة الحسابات المجبرة عند النشر.
 
 ### Secrets
 
@@ -215,7 +280,7 @@
 2. من اللوحة، قارن `relay_alive/PID` مع `youtube_health` و`source_age`.
 3. إذا التوكن 401/403: حدّث TikTok Secret؛ لا تعدّل الكود.
 4. إذا YouTube 403 `concurrentBroadcastsExceedLimit`: أغلق الحدث الزائد في Studio؛ لا تكرر POST.
-5. إذا CPU مرتفع: خفض `MAX_CONCURRENT_RELAYS` و`YOUTUBE_MAX_EVENTS` إلى 2، واترك `YOUTUBE_LIGHT_MAX=1`.
+5. إذا CPU مرتفع: خفض `MAX_CONCURRENT_RELAYS` و`YOUTUBE_MAX_EVENTS` إلى 2، واترك `YOUTUBE_LIGHT_MAX=0`؛ لا تعالج الضغط بترميز فيديو جديد.
 6. إذا build فشل بعد تحديث تبعية: ارجع إلى آخر commit ناجح؛ التبعيات الآن pinned لتقليل هذا الاحتمال.
 
 ## 8. ما لا يمكن ضمانه برمجيًا
@@ -224,7 +289,7 @@
 - كوكيز TikTok تنتهي وقد تحتاج تحققًا بشريًا.
 - YouTube يفرض quota وصلاحيات وحدود بث متزامن؛ 403 دائم لا يعالج بإعادة المحاولة السريعة.
 - انقطاع Hugging Face أو إعادة تشغيل الحاوية خارج سيطرة التطبيق.
-- stream copy يعتمد على صحة codec/GOP/timestamps الواردة؛ عند عدم صحتها يلزم ترميز محدود.
+- stream copy يعتمد على صحة codec/GOP/timestamps الواردة؛ المصدر الفاسد يجب أن يفشل بوضوح أو ينتظر rendition صالحًا، لا أن يتحول سرًا إلى x264.
 
 التصميم بعد الإصلاح يعالج هذه الحالات بمبدأ: **fail visible، لا تكرار أحداث، لا تسريب أسرار، وتعافٍ تلقائي حين يكون التعافي آمنًا**.
 

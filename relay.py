@@ -3,7 +3,7 @@ import fcntl, os, queue, re, select, threading, time, subprocess
 from collections import deque
 from urllib.parse import urlparse
 from curl_cffi import requests
-from flv_bridge import FLVBridge, FormatChanged
+from flv_bridge import FLVBridge
 
 
 def source_http_headers(url, user=None, headers_for=None):
@@ -188,22 +188,17 @@ class Sender:
     def send_mode(self):
         """Policy for what YouTube receives:
 
-           auto      -> copy when the source is provably H.264, otherwise a constant canvas.
-                        DEFAULT: TikTok serves this channel as HEVC 720x1280 at 3.1 Mbit/s
-                        (measured on @viggoo313: origin/hd5 = h265, hd = h264 720x1280@1M,
-                        and ffprobe cannot even decode the h265 payload). Forwarding h265 in
-                        FLV is exactly the "picture froze, viewers must leave the app and come
-                        back" symptom, because the player latches onto the first configuration.
-           copy      -> forward the source untouched (needs a proven H.264 source)
+           auto      -> copy a positively identified H.264 or HEVC source. HEVC is carried as
+                        Enhanced RTMP hvc1; no video decoder/encoder is inserted.
+           copy      -> forward supported encoded video access units untouched
            fixed1080 -> constant 1080x1920 canvas, re-encodes
            fixed720  -> constant  720x1280 canvas, re-encodes (lighter on CPU)
         """
         mode=(self.mode_override or os.getenv('YOUTUBE_SEND_MODE','auto')).strip().lower()
         if mode not in ('auto','copy','fixed1080','fixed720','matchgop'):
             raise ValueError('وضع الإرسال يجب أن يكون auto أو copy أو fixed1080 أو fixed720 أو matchgop')
-        # Sticky transcode is for HEVC / layout flap only. Measured 2026-09-27 on cpu-basic:
-        # two fixed720 publishers used 1.67–1.85 of 2.0 quota (peak 92.6%) with YouTube
-        # health still good — no headroom for a third. If this candidate is H264, copy.
+        # Optional legacy transcode fallback remains operator-selectable, but ordinary AVC/HEVC
+        # decoder-record replacement never selects it; the image defaults to byte-only copy.
         if self.sticky_mode:
             # Do NOT drop LIGHT just because the next TikTok label says h264.
             # That path produced COPY with output_seconds=0 on the same ingest
@@ -212,10 +207,10 @@ class Sender:
                 self._recovering_copy=True
                 return 'copy'
             return self.sticky_mode
-        # Stream copy is only legal for H.264 in FLV. Before trusting TikTok's own codec label,
-        # the caller may hand us the candidate it is about to send (see current_candidate).
+        # Stream copy supports legacy AVC and Enhanced-RTMP HEVC. Before trusting TikTok's
+        # label, the caller may hand us the candidate it is about to send (current_candidate).
         if mode in ('auto','copy') and self.current_candidate is not None:
-            # Copy needs proof, not wishful thinking — see copy_is_safe().
+            # Copy still needs positive codec evidence — see copy_is_safe().
             fb=self.allow_codec_fallback()
             if fb:return fb
         if mode=='auto':
@@ -292,27 +287,24 @@ class Sender:
             self.log('system','تغيّرت أبعاد المصدر عدة مرات خلال 10 دقائق؛ التحول تلقائيًا إلى كانفس ثابت (%s) لمنع تكرار الانقطاع'%os.getenv('YOUTUBE_FLAP_FALLBACK_MODE','matchgop'))
     @staticmethod
     def copy_is_safe(declared,probed):
-        """Stream copy is allowed only on positive proof of H.264, never on absence of evidence.
+        """Allow byte copy only with positive, non-conflicting AVC/HEVC evidence.
 
-        Why absence matters here: this rule decides whether the audience gets a live picture or
-        a frozen one. TikTok advertises the rendition codec (verified live on @viggoo313:
-        origin/hd5 = h265, hd = h264), while ffprobe sees only what the first bytes actually
-        decoded — and an empty answer from an h265 FLV is normal, not a clean bill of health
-        (measured here: origin/hd5 → probe returns no video stream at all, hd → h264 720x1280).
-        A needless re-encode costs CPU; a wrong copy costs every viewer their picture until they
-        leave the YouTube app and come back.
+        FFmpeg 7's FLV path preserves replacement decoder records for both codecs. HEVC output
+        additionally uses the Enhanced-RTMP ``hvc1`` advertisement; unknown codecs and a label /
+        probe disagreement remain unsafe rather than being guessed.
         """
         def norm(x):
             x=str(x or '').strip().lower()
-            return 'h264' if any(c in x for c in ('h264','avc')) else ('other' if x else '')
+            if any(c in x for c in ('h264','avc')):return 'h264'
+            if any(c in x for c in ('h265','hevc','hvc1')):return 'h265'
+            return 'other' if x else ''
         d,q=norm(declared),norm(probed)
-        if q=='h264':return d in ('','h264')   # measurement wins, but not against a h265 label
-        if q=='other':return False             # measured as something else: never copy
-        if d=='h264':return True               # no measurement available, declaration is clean
-        return False                           # h265 / unknown / unreadable → re-encode
+        if q in ('h264','h265'):return d in ('',q)
+        if q=='other':return False
+        return d in ('h264','h265')
     def allow_codec_fallback(self):
         """Decide from evidence once, then stick to it for the whole event."""
-        if str(os.getenv('YOUTUBE_AUTO_TRANSCODE','1')).strip().lower() in ('0','false','off','no'):return None
+        if str(os.getenv('YOUTUBE_AUTO_TRANSCODE','0')).strip().lower() in ('0','false','off','no'):return None
         cand=self.current_candidate
         if cand is None:return None
         found=self.live_probe(cand)
@@ -437,15 +429,10 @@ class Sender:
         return ''.join('%s: %s\r\n'%(k,v) for k,v in items.items() if v)
     @staticmethod
     def codec_unusable(candidate):
-        """True when the declared video codec cannot be stream-copied into FLV.
-
-        The copy path never re-encodes video, so anything other than H.264 (HEVC-only
-        renditions, or a source whose codec we cannot read) is pushed to YouTube still
-        wrapped in FLV and rejected there. Better to transcode than to fail forever.
-        """
+        """True when the declared codec is neither AVC nor Enhanced-RTMP HEVC."""
         codec=str((candidate or {}).get('codec') or '').strip().lower()
         if not codec:return False
-        return not any(c in codec for c in ('h264','avc','264'))
+        return not any(c in codec for c in ('h264','avc','264','h265','hevc','hvc1','265'))
     @staticmethod
     def hevc_payload(candidate):
         """هل ما سيدفعه FFmpeg فعلًا HEVC؟ الإعلان عن Enhanced-RTMP يُقاس على هذا لا على الوضع."""
@@ -456,10 +443,10 @@ class Sender:
     def enhanced_advertisement(self, mode, candidate):
         """قائمة خيارات FFmpeg لإعلان fourCcLive (Enhanced RTMP) — فارغة على تدفق H.264.
 
-        الوثيقة: `rtmp_enhanced_codecs` هو «ما يعلن العميل دعمه» في خاصية fourCcLive لرسالة
-        connect. سياسة هذه الشجرة لا تنسخ HEVC أصلًا (copy_is_safe يُعيد ترميز h265)، فإعلان hvc1
-        مع `-c:v copy` لمرشّح h264 كان كذبًا على حافة الاستقبال. YOUTUBE_ENHANCED_RTMP=off يطفئه
-        كليًا لمن يشكّ في أن الإعلان نفسه ما يُغلق الاتصال.
+        `rtmp_enhanced_codecs` advertises fourCcLive in the RTMP connect command. It is emitted
+        only when the bytes actually carried are HEVC; advertising hvc1 on an AVC-only source
+        previously caused receiver-side rejection. ``YOUTUBE_ENHANCED_RTMP=off`` remains an
+        emergency compatibility override.
         """
         switch = os.getenv('YOUTUBE_ENHANCED_RTMP', 'auto').strip().lower()
         if switch in ('0', 'off', 'no', 'legacy'):
@@ -733,9 +720,6 @@ class Sender:
                 return
             except (BrokenPipeError, OSError, ValueError):
                 return                      # FFmpeg هو من مات؛ الحلقة الرئيسية تتصرف
-            except FormatChanged:
-                sess['format_changed'] = True
-                return
 
     def _try_reattach(self, user, p, bridge, sess, stop, refresh, read_timeout, retries, response, pump):
         """Close only the TikTok HTTP; keep FFmpeg stdin so YouTube does not see a new ingest.
@@ -878,21 +862,10 @@ class Sender:
         self.current_candidate = candidate
         self.last_failure_side = ''
         self.lock_gold(candidate)
-        if self.hevc_payload(candidate) and self.sticky_mode not in ('matchgop','fixed720','fixed1080'):
-            ok=True
-            try:
-                from ingest import hub
-                ok=hub.light_available()
-            except Exception:
-                ok=True
-            if not ok:
-                raise RelayStartError('HEVC يحتاج ترميز وخيارات CPU ممتلئة')
-            self.sticky_mode='matchgop'
-            self.sticky_since=time.monotonic()
-            self._recovering_copy=False
-        guard = os.getenv('YOUTUBE_FORMAT_GUARD', 'on').lower() in ('1', 'on', 'true', 'yes')
         hls = (candidate or {}).get('media') == 'hls'
-        bridge = FLVBridge(detect_format_change=(self.send_mode() == 'copy' and guard and not hls))
+        # Replacement SPS/PPS or VPS/SPS/PPS records are forwarded through this bridge and the
+        # same FFmpeg/RTMPS publisher. They are not a reason to select x264 or restart output.
+        bridge = FLVBridge()
         response = None
         p = None
         error_reader = None
@@ -902,7 +875,7 @@ class Sender:
         diagnostics = []
         raw_tail = []          # آخر سطور stderr بعد الإخفاء: تُطبع عند الخروج، لا تُخزَّن خامًا
         read_timeout, retries, max_seconds = self._stream_tuning()
-        sess = {'last': time.monotonic(), 'ended': False, 'error': '', 'format_changed': False,
+        sess = {'last': time.monotonic(), 'ended': False, 'error': '',
                 'src_metered': False,
                 'force_stop': False, 'timeouts': 0, 'orphan': False, 'stable_notified': False, 'max_seconds': max_seconds,
                 'stall_reason': '', 'spawned': False, 'spawn_error': '',
@@ -1059,8 +1032,6 @@ class Sender:
                                         'ويوتيوب يبقى على آخر ثانية وصلته)' % (now - _fresh))
                 rc = p.poll()
                 if rc is not None:
-                    if sess['format_changed']:
-                        raise FormatChanged()
                     if not sess['ended'] and not stop.is_set() and rc:
                         gap = max(0.0, time.monotonic() - sess['last']) if sess.get('src_metered') else 0.0
                         suspect = float(os.getenv('YOUTUBE_SOURCE_GAP_SUSPECT_SECONDS', '8'))
@@ -1094,9 +1065,6 @@ class Sender:
                 sess['spawn_error'] = 'تعذر بدء FFmpeg/المصدر (%s)' % type(e).__name__
                 self.log(user, '[RELAY] فشل بدء الإرسال: %s' % sess['spawn_error'])
             raise
-        except FormatChanged:
-            sess['format_changed'] = True
-            raise
         except SourceStalled as e:
             sess['stall_reason'] = str(e)
             if not self.last_failure_side:
@@ -1117,7 +1085,7 @@ class Sender:
                     self.session = None
                 self.set(status='', stalled=False, note='لم يبدأ FFmpeg أصلًا')
                 raise RelayStartError(sess.get('spawn_error') or 'تعذر بدء جلسة الإرسال')
-            _why = sess.get('stall_reason') or sess.get('error') or ('تغيّر إعداد المصدر' if sess['format_changed'] else 'إيقاف عادي')
+            _why = sess.get('stall_reason') or sess.get('error') or 'إيقاف عادي'
             self._teardown(user, p, response, sess, stop, _why)
             if error_reader:
                 error_reader.join(timeout=1)

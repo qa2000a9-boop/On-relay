@@ -6,7 +6,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -U -r requirements.txt
 COPY app.py relay.py youtube_api.py youtube_manager.py flv_bridge.py tiktok_auth.py ingest.py index.html ./
-COPY verify.sh verify_tokens.py probe_live.py test_watchdog.py test_lifecycle.py test_relay.py test_concurrency.py ./
+COPY verify.sh verify_tokens.py probe_live.py test_watchdog.py test_lifecycle.py test_relay.py test_concurrency.py test_flv_bridge.py ./
 
 # TikTok Live Monitor → Direct Relay → YouTube. No local video files.
 ENV TZ=Asia/Baghdad \
@@ -15,12 +15,10 @@ ENV TZ=Asia/Baghdad \
     YOUTUBE_SOURCE_STALL_SECONDS=12 \
     MAX_CONCURRENT_RELAYS=4 \
     YOUTUBE_MAX_EVENTS=4 \
-    YOUTUBE_LIGHT_MAX=2 \
-    YOUTUBE_FORCE_TRANSCODE_USERS=ahmadbarbooka22,strongarmor \
-    YOUTUBE_FORCE_TRANSCODE_MODE=matchgop \
+    YOUTUBE_LIGHT_MAX=0 \
     YOUTUBE_TITLE_TEMPLATE="{broadcaster} | {date} {time}" \
     YOUTUBE_SEND_MODE=auto \
-    YOUTUBE_AUTO_TRANSCODE=1 \
+    YOUTUBE_AUTO_TRANSCODE=0 \
     YOUTUBE_AUDIO_PROFILE=aac_low \
     YOUTUBE_AUDIO_BITRATE=128k \
     YOUTUBE_AUDIO_CHANNELS=2 \
@@ -31,7 +29,6 @@ ENV TZ=Asia/Baghdad \
     YOUTUBE_RETRY_MIN=1 \
     YOUTUBE_RETRY_MAX=60 \
     YOUTUBE_SOURCE_LIMIT=6 \
-    YOUTUBE_FORMAT_GUARD=on \
     YOUTUBE_FLAP_LIMIT=4 \
     YOUTUBE_FLAP_FALLBACK_MODE=matchgop \
     YOUTUBE_COPY_RECOVERY=1 \
@@ -53,7 +50,7 @@ ENV TZ=Asia/Baghdad \
     YOUTUBE_PUMP_JOIN_SECONDS=2 \
     YOUTUBE_AUTH_PAUSE_SECONDS=90 \
     YOUTUBE_SESSION_MAX_SECONDS=21600 \
-    YOUTUBE_ENHANCED_RTMP=off \
+    YOUTUBE_ENHANCED_RTMP=auto \
     YOUTUBE_SOURCE_GAP_SUSPECT_SECONDS=8 \
     TIKTOK_TT_TARGET_IDC=useast1a \
     STORAGE_WAIT_SECONDS=30 \

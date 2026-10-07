@@ -8,18 +8,17 @@ pinned: false
 app_port: 7860
 ---
 
-# Reoo88/On — relay-v2.18-headroom
+# Reoo88/On — relay-v2.19-config-refresh
 
 رصد TikTok LIVE → FFmpeg → YouTube RTMPS.
 **لا تسجيل محلي، لا أرشيف فيديو، ولا ملفات فيديو على القرص.**
 
 ```text
-TikTok LIVE
-  → رصد مستقل لكل حساب
-  → H.264/FLV أولًا
-  → stream copy إن كان صالحًا
-  → matchgop/x264 عند الحاجة فقط
-  → YouTube RTMPS (OAuth لكل حساب، أو مفتاح بيئي واحد)
+TikTok H.264 أو H.265/FLV
+  → FLVBridge: تحويل HEVC القديم إلى Enhanced RTMP hvc1
+  → تمرير سجل SPS/PPS أو VPS/SPS/PPS المحدّث في الجلسة نفسها
+  → FFmpeg stream copy للفيديو (من دون فك/ترميز) + تطبيع AAC فقط
+  → جلسة YouTube RTMPS نفسها
 ```
 
 ## الدخول
@@ -35,21 +34,23 @@ TikTok LIVE
 
 - `MAX_CONCURRENT_RELAYS=4`: أربع عمليات نشر كحد أعلى.
 - `YOUTUBE_MAX_EVENTS=4`: أربعة أحداث يوتيوب كحد أعلى.
-- `YOUTUBE_LIGHT_MAX=2`: تحويلان x264 متزامنان كحد أقصى. أشبع CBR مع `veryfast` المورد (وسيط 99% من 2 vCPU)، وبقي `superfast` عند وسيط 85–91% وp95 ‏99–100% مع عودة إنذار YouTube؛ لذلك تستخدم الصورة `ultrafast` الذي كان أسرع محليًا `10.86x` مقابل `5.84x` لـ`superfast`. البقية تستخدم copy أو تنتظر.
+- `YOUTUBE_LIGHT_MAX=0` و`YOUTUBE_AUTO_TRANSCODE=0`: لا تحويل فيديو في المسار الافتراضي. H.264 يُنسخ كما هو، وH.265 يُحمل بـEnhanced RTMP `hvc1`. يبقى كود x264 القديم خيار تشغيل يدويًا فقط ولا يدخل في إصلاح تبدل سجلات المفكك.
 
-قيمة `0` في Variables تعني بلا سقف، ومتغيرات إعدادات الـSpace تتقدم على قيم Dockerfile. للاستخدام الآمن اترك الحدين على `4`، وخفّضهما إلى `2` إذا كثرت مصادر HEVC/PK أو بقي CPU فوق 85%؛ لا تُبقِ تحويلين إذا أثبت القياس بعد `ultrafast` أن المورد ما زال مشبعًا.
+متغيرات إعدادات الـSpace تتقدم على Dockerfile. اترك سقفي الناشرين/الأحداث على `4`، وراقب الشبكة وحكم YouTube؛ كلفة stream copy وAAC أقل كثيرًا من تحويلي x264 اللذين سبق أن أشبعا موردي CPU.
 
 ## الاعتمادية
 
-- إذا بقي خيط الإشراف حيًا ومات FFmpeg، يعيد watchdog تدويره بدل بقاء YouTube في `noData`.
-- يميّز الحارس انسداد خرج RTMPS عن صمت TikTok: يحدّث عنوان الاستقبال أولًا، وبعد رفضين متتاليين يحوّل ذلك المذيع وحده إلى `matchgop` ثابت بدل عاصفة COPY/HLS.
-- روابط المصدر الموقعة تُرصد من جديد، مع حارس صمت افتراضي 12 ثانية.
-- للحساب الذي يلزم تثبيته منذ أول إطار: `YOUTUBE_FORCE_TRANSCODE_USERS=user1,user2` و`YOUTUBE_FORCE_TRANSCODE_MODE=matchgop`؛ يلتزم ذلك بسقف `YOUTUBE_LIGHT_MAX` ولا يعمّم الترميز على الجميع.
-- مسار x264 يستخدم CBR فعليًا (`bitrate=minrate=maxrate` مع `nal-hrd=cbr`) لا CRF محدود الذروة؛ هذا يبقي معدل البيانات ثابتًا حتى في المشاهد الساكنة ويعالج السبب المقاس لتشخيص YouTube `videoIngestionStarved` الناتج عن هبوط الفيديو إلى معدل شبه صفري.
+- تغيّر `AVCDecoderConfigurationRecord` أو `HEVCDecoderConfigurationRecord` لا يرمي `FormatChanged` ولا يقتل FFmpeg: يمر السجل الجديد قبل الإطار الذي يحتاجه عبر RTMPS المفتوح نفسه.
+- `FLVBridge` يحافظ على بايتات الصورة وCTS، ويصل أزمنة DTS عند تجديد رابط HTTP-FLV من دون رأس FLV ثانٍ. سجل جديد كامل يحل محل السابق؛ لا تُخلط مجموعات قد تحمل IDs متعارضة.
+- FFmpeg 7 ينقل تغيير extradata من demuxer إلى muxer ويعيد كتابة SequenceStart؛ يثبت الاختبار الحتمي ذلك لـH.264 وH.265.
+- إذا بقي خيط الإشراف حيًا ومات FFmpeg لسبب آخر، يعيد watchdog تدويره بدل بقاء YouTube في `noData`.
+- روابط المصدر الموقعة تُرصد من جديد، مع حارس صمت افتراضي 12 ثانية. الوضع الافتراضي يمنع تحويل الفيديو؛ خيارات `matchgop` القديمة لا تعمل إلا إذا فعّلها المشغل ورفع `YOUTUBE_LIGHT_MAX` عمدًا.
 - الحماية من تكرار مذيع واحد ومن خلط مذيعين على مفتاح RTMPS بيئي واحد مفعلة.
 - الحالة والتوكنات تحفظ في Storage Bucket المركب على `/data`؛ كوكيز TikTok المخزنة تُكتب بصلاحية `0600`.
 - كوكي TikTok لا يُرسل إلى روابط CDN الموقعة خارج `tiktok.com`؛ طلبات الوسائط العامة تستعمل `Referer` فقط.
 - سجلات الأحداث المهمة تذهب إلى stdout، بينما access log الدوري معطل لتسهيل التشخيص.
+
+> **حد معروف:** تبدل المقاس/الـprofile داخل **الترميز نفسه** مدعوم ومختبر. أما تبدل H.264↔H.265 على track واحد فيمثله الجسر بايتيًا من دون رمي استثناء، لكن FFmpeg 7 ينشئ له `AVStream` متأخرًا لا يدخل في خريطة الخرج المفتوحة. لذلك تُثبّت سياسة المصدر الترميز نفسه عند تجديد الرابط ولا تدّعي تبدلًا سلسًا بين codecين؛ دعمه الحقيقي يحتاج ناشر RTMP tag-level أو مسار Enhanced-RTMP متعدد المسارات واختبار قبول YouTube، لا دمج SPS/PPS ولا إعادة تشغيل مخفية.
 
 ## تنبيه التشغيل جنبًا إلى جنب
 
@@ -62,7 +63,9 @@ PASSWORD=test DATA_DIR="$(mktemp -d)" sh verify.sh
 ```
 
 تفاصيل التشخيص، الأدلة، المخاطر، وخطة التشغيل: [`AUDIT_AR.md`](./AUDIT_AR.md).
+
 ## Privacy Policy & Terms
-This application uses YouTube API Services to allow authenticated users to broadcast live content to their own YouTube channels. 
+
+This application uses YouTube API Services to allow authenticated users to broadcast live content to their own YouTube channels.
 - By using this app, users agree to be bound by the [YouTube Terms of Service](https://www.youtube.com/t/terms) and [Google Privacy Policy](https://www.google.com/policies/privacy).
 - We do not store or share personal user data with third parties.
