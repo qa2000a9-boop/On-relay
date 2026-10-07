@@ -4,6 +4,7 @@ from collections import deque
 from urllib.parse import urlparse
 from curl_cffi import requests
 from flv_bridge import FLVBridge
+from stream_monitor import log_event, note_rtmp_open
 
 
 def source_http_headers(url, user=None, headers_for=None):
@@ -865,7 +866,7 @@ class Sender:
         hls = (candidate or {}).get('media') == 'hls'
         # Replacement SPS/PPS or VPS/SPS/PPS records are forwarded through this bridge and the
         # same FFmpeg/RTMPS publisher. They are not a reason to select x264 or restart output.
-        bridge = FLVBridge()
+        bridge = FLVBridge(user=user)
         response = None
         p = None
         error_reader = None
@@ -879,7 +880,8 @@ class Sender:
                 'src_metered': False,
                 'force_stop': False, 'timeouts': 0, 'orphan': False, 'stable_notified': False, 'max_seconds': max_seconds,
                 'stall_reason': '', 'spawned': False, 'spawn_error': '',
-                'writing': False, 'output_failure': False, 'ff_last': time.monotonic()}
+                'writing': False, 'output_failure': False, 'connection_event': False,
+                'ff_last': time.monotonic()}
         self.set(status='الاتصال بيوتيوب', source=candidate['label'], output_seconds=0,
                  last_output_at=None, stalled=False, last_source_at=sess['last'], source_bytes=0)
         with self.lock:
@@ -901,6 +903,9 @@ class Sender:
                                      stderr=subprocess.PIPE, bufsize=0)
             sess['spawned'] = True
             sess['spawned_at'] = time.monotonic()
+            if destination.startswith(('rtmp://','rtmps://')):
+                note_rtmp_open(user,{'mode':self.active_mode or self.send_mode(),
+                                     'codec':'h265' if self.hevc_payload(candidate) else 'h264'})
             with self.lock:
                 self.process = p
             self.log(user, '[RELAY] بدء FFmpeg ← %s (%s؛ mode=%s)' % (candidate['label'],
@@ -1064,11 +1069,15 @@ class Sender:
             if p is None:
                 sess['spawn_error'] = 'تعذر بدء FFmpeg/المصدر (%s)' % type(e).__name__
                 self.log(user, '[RELAY] فشل بدء الإرسال: %s' % sess['spawn_error'])
+            log_event(user,'CONNECTION_ERROR',{'scope':self.last_failure_side or 'startup',
+                'error_type':type(e).__name__,'stage':'open'});sess['connection_event']=True
             raise
         except SourceStalled as e:
             sess['stall_reason'] = str(e)
             if not self.last_failure_side:
                 self.last_failure_side = 'source'
+            log_event(user,'CONNECTION_ERROR',{'scope':self.last_failure_side,
+                'error_type':type(e).__name__,'reason':str(e)[:300]});sess['connection_event']=True
             tag = 'خرج الإرسال' if self.last_failure_side == 'output' else 'المصدر'
             self.log(user, '[WATCHDOG] توقف %s: %s' % (tag, e))
             raise
@@ -1086,6 +1095,9 @@ class Sender:
                 self.set(status='', stalled=False, note='لم يبدأ FFmpeg أصلًا')
                 raise RelayStartError(sess.get('spawn_error') or 'تعذر بدء جلسة الإرسال')
             _why = sess.get('stall_reason') or sess.get('error') or 'إيقاف عادي'
+            if self.last_failure_side=='output' and not sess.get('connection_event'):
+                log_event(user,'CONNECTION_ERROR',{'scope':'youtube_rtmp','reason':_why[:300],
+                    'ffmpeg_exit_code':p.poll()});sess['connection_event']=True
             self._teardown(user, p, response, sess, stop, _why)
             if error_reader:
                 error_reader.join(timeout=1)

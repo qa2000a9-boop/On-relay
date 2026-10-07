@@ -392,7 +392,9 @@ check('Dockerfile defaults to byte-copy AVC/Enhanced-HEVC without forced x264',
       'YOUTUBE_LIGHT_MAX=0' in df and
       'YOUTUBE_AUTO_TRANSCODE=0' in df and
       'YOUTUBE_FORCE_TRANSCODE_USERS=' not in df and
-      'YOUTUBE_ENHANCED_RTMP=auto' in df)
+      'YOUTUBE_ENHANCED_RTMP=auto' in df and
+      'stream_monitor.py' in df and 'YOUTUBE_HEALTH_INTERVAL=20' in df and
+      'STREAM_EVENT_MAX=10000' in df)
 mgr_src=(ROOT/'youtube_manager.py').read_text()
 check('run_manager calls restart_dead_senders', 'restart_dead_senders' in mgr_src.split('def run_manager')[1])
 pump=(ROOT/'relay.py').read_text()

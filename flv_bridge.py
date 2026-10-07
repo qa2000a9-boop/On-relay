@@ -23,6 +23,11 @@ References:
 - FFmpeg 7.1 ``flvdec.c``/``flvenc.c`` NEW_EXTRADATA handling
 - GStreamer bugs 797255/797256 (stream headers/caps changes in streamable FLV)
 """
+import os
+from collections import deque
+from stream_monitor import log_event, video_dimensions
+
+
 class FormatChanged(Exception):
     """Compatibility name; decoder-configuration changes no longer raise it."""
 
@@ -50,7 +55,7 @@ def _set_tag_ts(header, ts):
 
 
 class FLVBridge:
-    def __init__(self,detect_format_change=False,allow_raise=None):
+    def __init__(self,detect_format_change=False,allow_raise=None,user='',event_logger=None):
         """Create a streaming bridge.
 
         ``detect_format_change`` and ``allow_raise`` remain accepted for callers from older
@@ -60,13 +65,43 @@ class FLVBridge:
         self.buffer=bytearray();self.header_done=False;self.converted_tags=0
         self.detect_format_change=bool(detect_format_change)  # compatibility/observability only
         self.allow_raise=allow_raise
-        self.video_cfg=None;self.video_codec=None;self.format_changes=0;self.codec_changes=0
+        self.user=str(user or 'system');self.event_logger=event_logger or log_event
+        self.video_cfg=None;self.video_codec=None;self.video_size=None
+        self.format_changes=0;self.codec_changes=0
         self.skip_file_header=False
         self.skip_script=False
         self.skip_same_cfg=False
         self.last_out_ts=None
         self.ts_bias=0
         self.ts_bias_pending=False
+        self._video_samples=deque();self._bitrate_kbps=None;self._bitrate_check_ts=None
+        self._last_keyframe_ts=None;self._keyframe_interval=None;self._keyframe_event_ts=None
+    def _event(self,event,details):
+        try:self.event_logger(self.user,event,details)
+        except Exception:pass
+    def _observe_frame(self,ts,size,keyframe):
+        samples=self._video_samples;samples.append((ts,size))
+        while samples and ts-samples[0][0]>4000:samples.popleft()
+        if len(samples)>=2 and samples[-1][0]-samples[0][0]>=3000 and (
+                self._bitrate_check_ts is None or ts-self._bitrate_check_ts>=2000):
+            span=max(1,samples[-1][0]-samples[0][0]);kbps=round(sum(x[1] for x in samples)*8/span,1)
+            old=self._bitrate_kbps;self._bitrate_kbps=kbps;self._bitrate_check_ts=ts
+            ratio=abs(kbps-old)/max(old,1) if old is not None else 0
+            threshold=max(0.1,float(os.getenv('STREAM_BITRATE_CHANGE_RATIO','0.35')))
+            minimum=max(1.0,float(os.getenv('STREAM_BITRATE_CHANGE_KBPS','50')))
+            if old is not None and ratio>=threshold and abs(kbps-old)>=minimum:
+                self._event('BITRATE_CHANGE',{'old_kbps':old,'new_kbps':kbps,
+                    'change_percent':round((kbps-old)*100/max(old,1),1),'source_dts_ms':ts})
+        if keyframe:
+            if self._last_keyframe_ts is not None and ts>self._last_keyframe_ts:
+                interval=ts-self._last_keyframe_ts;old=self._keyframe_interval
+                if old is not None and abs(interval-old)>=max(500,old*0.30) and (
+                        self._keyframe_event_ts is None or ts-self._keyframe_event_ts>=5000):
+                    self._event('KEYFRAME_CHANGE',{'old_interval_ms':round(old,1),
+                        'new_interval_ms':interval,'source_dts_ms':ts})
+                    self._keyframe_event_ts=ts
+                self._keyframe_interval=interval if old is None else old*0.7+interval*0.3
+            self._last_keyframe_ts=ts
     def reconnect(self):
         """Prepare to splice a new TikTok FLV into the same FFmpeg stdin.
 
@@ -79,6 +114,8 @@ class FLVBridge:
         self.skip_script=True
         self.skip_same_cfg=True
         self.ts_bias_pending=self.last_out_ts is not None
+        self._event('RECONNECT',{'scope':'tiktok_http','outbound_rtmp_reused':True,
+                                 'last_output_dts_ms':self.last_out_ts})
     def feed(self,chunk):
         self.buffer.extend(chunk);output=bytearray()
         if not self.header_done:
@@ -96,7 +133,7 @@ class FLVBridge:
             if len(self.buffer)-offset<total:break
             body=bytes(self.buffer[offset+11:offset+11+size]);tag_type=header[0]
             if tag_type & 0x20:raise ValueError('Filtered/encrypted FLV tag is unsupported')
-            kind = tag_type & 31
+            kind = tag_type & 31;raw_ts=_tag_ts(header)
             if kind==18 and self.skip_script:
                 offset+=total
                 continue
@@ -114,13 +151,31 @@ class FLVBridge:
             if kind==9:
                 signature=_video_signature(body)
                 if signature is not None:
-                    previous=self.video_cfg
+                    previous=self.video_cfg;old_size=self.video_size
                     changed=previous is not None and signature!=previous
+                    codec=signature[:4].decode('ascii','replace')
+                    new_size=video_dimensions(codec,signature[4:])
                     if changed:
                         self.format_changes+=1
-                        if signature[:4]!=previous[:4]:self.codec_changes+=1
-                    self.video_cfg=signature
-                    self.video_codec=signature[:4].decode('ascii','replace')
+                        old_codec=previous[:4].decode('ascii','replace')
+                        codec_changed=codec!=old_codec
+                        if codec_changed:
+                            self.codec_changes+=1;self._video_samples.clear()
+                            self._bitrate_kbps=None;self._last_keyframe_ts=None;self._keyframe_interval=None
+                        details={'codec':codec,'previous_codec':old_codec,'source_dts_ms':raw_ts,
+                                 'old_config_bytes':len(previous)-4,'new_config_bytes':len(signature)-4,
+                                 'outbound_rtmp_reused':True}
+                        self._event('DECODER_CONFIG_CHANGE',details)
+                        if codec_changed:self._event('CODEC_CHANGE',details)
+                        if old_size and new_size and old_size!=new_size:
+                            self._event('RESOLUTION_CHANGE',{'codec':codec,
+                                'old_width':old_size[0],'old_height':old_size[1],
+                                'new_width':new_size[0],'new_height':new_size[1],
+                                'source_dts_ms':raw_ts,'outbound_rtmp_reused':True})
+                    elif previous is None:
+                        self._event('STREAM_CONFIG',{'codec':codec,'width':new_size[0] if new_size else None,
+                            'height':new_size[1] if new_size else None,'config_bytes':len(signature)-4})
+                    self.video_cfg=signature;self.video_codec=codec;self.video_size=new_size
                     # Only the first identical record after reconnect is redundant. A changed
                     # record is emitted now, before any dependent coded frame in this input.
                     if self.skip_same_cfg:
@@ -128,7 +183,6 @@ class FLVBridge:
                         if previous is not None and not changed:
                             offset+=total
                             continue
-            raw_ts=_tag_ts(header)
             if self.ts_bias_pending:
                 self.ts_bias=(self.last_out_ts or 0)+40-raw_ts
                 self.ts_bias_pending=False
@@ -137,6 +191,11 @@ class FLVBridge:
             # Equal DTS across audio/video (or config/frame) is valid and must not be rewritten.
             # Only reconnect() adds one constant bias; last_out_ts tracks the emitted maximum.
             self.last_out_ts=out_ts if self.last_out_ts is None else max(self.last_out_ts,out_ts)
+            if kind==9 and body:
+                enhanced=bool(body[0]&0x80);packet=(body[0]&15) if enhanced else (body[1] if len(body)>1 else -1)
+                codec_id=body[0]&15
+                coded=(enhanced and packet in (1,3)) or (not enhanced and codec_id==7 and packet==1)
+                if coded:self._observe_frame(out_ts,len(body),((body[0]>>4)&7)==1)
             header[1:4]=len(body).to_bytes(3,'big')
             output.extend(header);output.extend(body);output.extend((11+len(body)).to_bytes(4,'big'))
             offset+=total

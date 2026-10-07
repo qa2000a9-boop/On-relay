@@ -5,7 +5,7 @@ RUN ffmpeg -hide_banner -h protocol=rtmps 2>&1 | grep -q rtmp_enhanced_codecs
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -U -r requirements.txt
-COPY app.py relay.py youtube_api.py youtube_manager.py flv_bridge.py tiktok_auth.py ingest.py index.html ./
+COPY app.py relay.py youtube_api.py youtube_manager.py flv_bridge.py stream_monitor.py tiktok_auth.py ingest.py index.html ./
 COPY verify.sh verify_tokens.py probe_live.py test_watchdog.py test_lifecycle.py test_relay.py test_concurrency.py test_flv_bridge.py ./
 
 # TikTok Live Monitor → Direct Relay → YouTube. No local video files.
@@ -35,7 +35,8 @@ ENV TZ=Asia/Baghdad \
     YOUTUBE_COPY_RECOVERY_SECONDS=60 \
     YOUTUBE_X264_PRESET=ultrafast \
     YOUTUBE_FIFO_TIMESHIFT=0 \
-    YOUTUBE_HEALTH_INTERVAL=60 \
+    YOUTUBE_HEALTH_INTERVAL=20 \
+    STREAM_EVENT_MAX=10000 \
     YOUTUBE_OBS_HOLD_SECONDS=900 \
     YOUTUBE_SOURCE_RETRY=15 \
     YOUTUBE_FORCE_GAP=5 \

@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 from urllib.parse import urlparse
 from curl_cffi import requests
 from relay import RelayStartError, Sender, SourceStalled, source_http_headers
+from stream_monitor import log_event
 import inspect
 
 from youtube_api import GoogleAPI, Journal, APIError
@@ -1758,7 +1759,7 @@ class ManagedYouTube:
         (videoResolutionUnsupported / videoCodec) and why playback stalls (gopSizeLong /
         openGop). Surfacing it replaces guesswork with ground truth. Polled on a slower
         cadence than the life-cycle check so it stays inside the quota budget."""
-        interval=max(45,int(os.getenv('YOUTUBE_HEALTH_INTERVAL','60')))
+        interval=max(15,int(os.getenv('YOUTUBE_HEALTH_INTERVAL','20')))
         if time.time()-float(ev.get('last_health') or 0)<interval:return
         stream_id=(self.journal.read()['streams'].get(user) or {}).get('id')
         if not stream_id:return
@@ -1774,6 +1775,8 @@ class ManagedYouTube:
         text=' | '.join(issues)
         prev=ev.get('last_issues')
         status=str(health.get('status') or '')
+        log_event(user,'YOUTUBE_HEALTH',{'status':status or 'unknown','issues':issues,
+                                         'issue_count':len(issues)})
         self.event_update(key,youtube_health=status,youtube_issues=text,last_issues=text)
         if text and text!=prev:
             self.log(user,'يوتيوب يشخّص البث: '+text)

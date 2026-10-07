@@ -129,11 +129,14 @@ with TestClient(appmod.app) as client:
     unauth=client.get('/api/state')
     wrong=client.get('/api/state',auth=('admin','wrong'))
     right=client.get('/api/state',auth=('admin',os.environ['PASSWORD']))
+    stream_events=client.get('/api/stream-events',auth=('admin',os.environ['PASSWORD']))
 check('embedded root shows login instead of raw 401', root.status_code==200 and 'login-panel' in root.text)
 check('public health contains no broadcaster/account details', set(health)<= {'status','application','monitor','version'}, str(health))
 check('operational API rejects anonymous access', unauth.status_code==401)
 check('operational API rejects a wrong password', wrong.status_code==401)
 check('operational API accepts the configured password', right.status_code==200)
+check('authenticated stream-event API exposes the bounded JSON log',
+      stream_events.status_code==200 and stream_events.json().get('file')=='logs/stream_events.json')
 
 appmod.set_token('alice','sessionid='+'x'*32)
 mode=stat.S_IMODE(appmod.TOKENS.stat().st_mode)

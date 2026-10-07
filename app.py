@@ -47,6 +47,7 @@ try:
     ROOT.mkdir(parents=True,exist_ok=True)
 except OSError as e:
     logging.error('cannot create %s (%s) — starting read-only', ROOT, type(e).__name__)
+os.environ.setdefault('STREAM_EVENTS_PATH',str(ROOT/'logs'/'stream_events.json'))
 
 def _ensure_root():
     try:
@@ -441,6 +442,7 @@ def rank_sources(source):
 
 from youtube_manager import ManagedYouTube
 from relay import Sender, SourceStalled, RelayStartError
+from stream_monitor import read_events
 def enabled_accounts():
     with lock:return [u for u,t in tasks.items() if t.get('enabled')]
 youtube=ManagedYouTube(FFMPEG,observe_session,log,enabled_accounts,ROOT/'youtube-api-state.json',headers_for=tiktok_headers)
@@ -906,6 +908,10 @@ def health_detail():
 
 @app.get('/api/youtube')
 def youtube_state():return youtube.snapshot()
+@app.get('/api/stream-events')
+def stream_events(limit:int=200,broadcaster:str=''):
+    rows=read_events(limit,broadcaster.strip().lstrip('@') or None)
+    return {'count':len(rows),'events':rows,'file':'logs/stream_events.json'}
 @app.post('/api/youtube/check')
 def youtube_check():
     try:return {'channel':youtube.check()}

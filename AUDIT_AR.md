@@ -1,6 +1,6 @@
 # تقرير تدقيق وإصلاح Space `Reoo88/On`
 
-**التاريخ:** 2026-10-07 — **النسخة المنشورة قبل هذا التغيير:** `0a92b5b` — **النسخة الجديدة المرشحة:** `relay-v2.19-config-refresh`
+**التاريخ:** 2026-10-07 — **النسخة المنشورة قبل هذا التغيير:** `fa14eaf` — **النسخة الجديدة المرشحة:** `relay-v2.20-stream-monitor`
 
 > هذا تقرير تقني وتشغيلي، وليس وعدًا بمنع كل عطل مستقبلي. TikTok وYouTube وHugging Face خدمات خارجية تتغير دون تحكم المشروع؛ الهدف هو منع الأعطال المعروفة، كشف الأعطال الجديدة بسرعة، والتعافي الآمن دون إنشاء أحداث مكررة.
 
@@ -185,6 +185,22 @@ Enhanced RTMP v2 يعرّف multitrack، لكن ذلك لا يجعل track وا�
 
 أي أن فيديو H.264 ينسخ، وفيديو H.265 ينسخ مع إعلان `hvc1`، ولا يوجد فك/scale/x264 في هذا الإصلاح. يبقى AAC normalization منفصلًا ولا يغيّر إطارات الفيديو. مسار x264 التاريخي ما زال في المصدر كخيار يدوي فقط؛ رفع `YOUTUBE_LIGHT_MAX` هو opt-in صريح.
 
+#### سجل أحداث البث الدائم
+
+أضيف `stream_monitor.py` ويكتب مصفوفة JSON محدودة افتراضيًا إلى `logs/stream_events.json` تحت `DATA_DIR`/Storage Bucket؛ يضيف كل حدث بكلفة ثابتة تقريبًا ويضغط الملف دوريًا عبر atomic replace بدل إعادة كتابة الملف كاملًا مع كل health poll. كل سجل يحوي `timestamp` بتوقيت UTC و`sequence` و`broadcaster` و`event` و`details`. لا تُكتب فيديوهات أو access units أو URLs أو stream keys أو cookies/tokens؛ المرشح يحذف هذه المفاتيح قبل الكتابة، والملف `0600` ويحتفظ بآخر 10,000 حدث فقط.
+
+الأحداث المتصلة فعليًا بمصادرها:
+
+- `CODEC_CHANGE`: من مقارنة FourCC في SequenceStart داخل `FLVBridge`.
+- `RESOLUTION_CHANGE`: من parsing بايتي لـSPS داخل avcC/hvcC، من دون فك إطار.
+- `BITRATE_CHANGE`: نافذة أربع ثوانٍ من أحجام video tags وDTS، بعتبة نسبة 35% وفارق 50 kbit/s لتجنب ضجيج VBR العادي.
+- `KEYFRAME_CHANGE`: من keyframe flag وفرق DTS بين الإطارات المفتاحية، مع rate limit.
+- `RECONNECT`: يميز `scope=tiktok_http` مع `outbound_rtmp_reused=true` عن `scope=youtube_rtmp` عند فتح ناشر خرج ثانٍ فعليًا.
+- `CONNECTION_ERROR`: من فشل الفتح أو حارس source/output أو خروج FFmpeg على جهة YouTube.
+- `YOUTUBE_HEALTH`: من `status.healthStatus` وقائمة configuration issues كل 20 ثانية (الحد الأدنى 15 ثانية).
+
+يمكن للمشغل قراءة السجل من endpoint محمي بالمصادقة: `GET /api/stream-events?limit=200&broadcaster=user`. هذا السجل هو دليل اختبار PK والخلفية والإشعارات؛ لكنه لا يستبدل مشاهدة عميل YouTube فعلية لأن العطل الأصلي كان player-side بينما VOD سليم.
+
 #### المراجع التي حُكم بها
 
 - Enhanced RTMP v2 الرسمي: <https://veovera.org/docs/enhanced/enhanced-rtmp-v2.pdf>
@@ -208,13 +224,13 @@ YouTube يسرد H.265 ضمن codecs المقبولة حاليًا لـRTMP/RTMP
 
 ## 5. اختبارات حقيقية ومحاكاة واقعية
 
-نفذ `verify.sh` بعد إصلاح config passthrough، والنتيجة **314/314** فحصًا ناجحًا:
+نفذ `verify.sh` بعد إصلاح config passthrough وإضافة المراقبة، والنتيجة **325/325** فحصًا ناجحًا:
 
 - فحص بنيوي واحد يؤكد غياب التسجيل وواجهة تنزيل الفيديو.
 - 25 فحص تزامن وعزل حسابات.
-- 28 regression للدخول والخصوصية وحدود الكوكي وفصل عطل RTMPS عن جوع المصدر.
+- 29 regression للدخول والخصوصية وحدود الكوكي وفصل عطل RTMPS عن جوع المصدر، ومنها API سجل الأحداث المحمي.
 - 83 فحص relay/API/UI، ومنها غياب أي runtime caller لـ`FormatChanged` وافتراضات Docker الخاصة بالنسخ.
-- 23 فحصًا جديدًا خاصًا بـFLVBridge: AVC/HEVC، CTS/DTS، reconnect، multi-SPS/PPS، transition مرصود، وتمرير FFmpeg الحقيقي للسجلين ولـaccess units بالبايت.
+- 33 فحصًا خاصًا بـFLVBridge/StreamMonitor: AVC/HEVC، CTS/DTS، reconnect، multi-SPS/PPS، parsing دقة SPS، codec/resolution/bitrate/keyframe events، JSON وصلاحية `0600` وتنقية الأسرار، وتمرير FFmpeg الحقيقي للسجلين ولـaccess units بالبايت.
 - 40 فحص completion، منها FFmpeg حقيقي ومقارنة مهلات الصمت 12/30/45 ثانية.
 - 38 فحص watchdog بشبكة HTTP محلية وFFmpeg حقيقي، ومنها أن HEVC يستخدم `-c:v copy` ولا يدخل `libx264`.
 - 76 فحص lifecycle، منها source stall → cleanup → re-observe → session جديدة، استئناف حدث YouTube نفسه، حدود التزامن، 403، offline، HLS fallback، وعدم تراكم العمليات.
@@ -242,6 +258,8 @@ YouTube يسرد H.265 ضمن codecs المقبولة حاليًا لـRTMP/RTMP
 | `YOUTUBE_FORCE_TRANSCODE_USERS` | احذف المتغير | لا يُجبر أحمد أو Strong على `matchgop` |
 | `YOUTUBE_ENHANCED_RTMP` | `auto` | يعلن `hvc1` فقط عندما يكون payload المنسوخ HEVC، ولا يعلنه كذبًا على H.264 |
 | `YOUTUBE_VIDEO_MODE` | `original` | يبقي H.264 وH.265 ضمن المرشحين؛ يفضل H.264 مفيدًا عند وجوده ويقبل HEVC عند غيابه |
+| `YOUTUBE_HEALTH_INTERVAL` | `20` | يسجل healthStatus أثناء سيناريو الاختبار؛ راقب quota عند 3–5 أحداث متزامنة |
+| `STREAM_EVENT_MAX` | `10000` | يمنع نمو `stream_events.json` بلا حد |
 | `YOUTUBE_DAILY_BUDGET` | اترك القيمة الحالية المدروسة | منع استنزاف API |
 
 في سقفي الناشرين/الأحداث تعني `0` بلا سقف، فلا تضعها بدل `4`. أما `YOUTUBE_LIGHT_MAX=0` فمعناه المقصود **صفر عمليات x264**. Variables في الـSpace تتقدم على Dockerfile، لذا يجب حذف القيم القديمة `2` وقائمة الحسابات المجبرة عند النشر.

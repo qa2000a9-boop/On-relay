@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Deterministic decoder-record/reconnect tests; no network or transcoding."""
+import json
 import os
 import pathlib
 import shutil
@@ -10,6 +11,7 @@ import tempfile
 ROOT=pathlib.Path(sys.argv[1] if len(sys.argv)>1 else pathlib.Path(__file__).parent).resolve()
 sys.path.insert(0,str(ROOT))
 from flv_bridge import FLVBridge  # noqa: E402
+from stream_monitor import StreamMonitor, video_dimensions  # noqa: E402
 
 passed=failed=0
 def check(name,ok,detail=''):
@@ -69,7 +71,9 @@ VIDEO_H=b'\x00\x00\x00\x04\x26\x01\xaf\x09'
 
 # A changed AVCDecoderConfigurationRecord must precede its dependent frame and must not raise,
 # even when an old caller still enables detect_format_change.
-b=FLVBridge(detect_format_change=True,allow_raise=lambda:True)
+events=[]
+b=FLVBridge(detect_format_change=True,allow_raise=lambda:True,user='alice',
+            event_logger=lambda user,event,details:events.append((user,event,details)))
 avc_input=flv(tag(9,0,seq('avc1',AVC_A)),tag(9,0,coded('avc1',VIDEO_A,b'\xff\xff\xfe')),
               tag(9,40,seq('avc1',AVC_B)),tag(9,40,coded('avc1',VIDEO_A)))
 avc_out=chunked(b,avc_input);avc_tags=parse(avc_out)
@@ -81,6 +85,9 @@ check('AVC coded bytes and signed CTS pass unchanged',
       [x[2] for x in avc_tags if x[0]==9 and x[2][1:2]==b'\x01']==
       [coded('avc1',VIDEO_A,b'\xff\xff\xfe'),coded('avc1',VIDEO_A)])
 check('continuous-source DTS is preserved exactly',[x[1] for x in avc_tags]==[0,0,40,40])
+check('AVC config and resolution changes are recorded with broadcaster identity',
+      [x[1] for x in events]==['STREAM_CONFIG','DECODER_CONFIG_CHANGE','RESOLUTION_CHANGE'] and
+      events[-1][0]=='alice' and events[-1][2]['new_width']==640)
 
 # A complete avcC may itself contain accumulated arrays. Preserve the record as a unit rather
 # than trying to append old records with potentially conflicting parameter-set IDs.
@@ -110,11 +117,15 @@ eh=parse(FLVBridge().feed(flv(tag(9,0,eh_seq),tag(9,1,eh_frame))))
 check('already-enhanced hvc1 bodies pass unchanged',[x[2] for x in eh]==[eh_seq,eh_frame])
 
 # Reattach suppresses only an identical startup record and preserves timestamp continuity.
-br=FLVBridge();first=br.feed(flv(tag(9,100,seq('avc1',AVC_A)),tag(9,140,coded('avc1',VIDEO_A))))
+reconnect_events=[]
+br=FLVBridge(user='alice',event_logger=lambda user,event,details:reconnect_events.append((event,details)))
+first=br.feed(flv(tag(9,100,seq('avc1',AVC_A)),tag(9,140,coded('avc1',VIDEO_A))))
 last=br.last_out_ts;br.reconnect()
 second=br.feed(flv(tag(18,0,b'metadata'),tag(9,0,seq('avc1',AVC_A)),tag(9,40,coded('avc1',VIDEO_A))))
 joined=parse(first+second)
 check('reattach drops second FLV header and startup metadata',len(second)>0 and not second.startswith(b'FLV') and all(x[0]!=18 for x in joined))
+check('source reattach is recorded without claiming RTMP closure',
+      reconnect_events[-1][0]=='RECONNECT' and reconnect_events[-1][1]['outbound_rtmp_reused'] is True)
 check('reattach drops only identical startup decoder record',sum(1 for x in joined if x[0]==9 and x[2][1:2]==b'\x00')==1)
 check('reattach shifts DTS once while preserving valid equal timestamps',
       br.last_out_ts>last and all(a[1]<=z[1] for a,z in zip(joined,joined[1:])))
@@ -129,12 +140,15 @@ check('changed reattach remains on one FLV byte stream',not part2.startswith(b'F
 # The byte bridge can represent a FourCC transition without raising or closing. FFmpeg 7 creates
 # a new late AVStream for such a transition, so production source selection still pins one codec;
 # same-codec decoder-record replacement above is the fully verified path.
-bs=FLVBridge(detect_format_change=True)
+switch_events=[]
+bs=FLVBridge(detect_format_change=True,user='alice',
+             event_logger=lambda user,event,details:switch_events.append(event))
 switch=bs.feed(flv(tag(9,0,seq('avc1',AVC_A)),tag(9,1,coded('avc1',VIDEO_A)),
                    tag(9,40,seq('hvc1',HEVC_A,legacy=False)),tag(9,41,coded('hvc1',VIDEO_H,legacy=False))))
 switch_tags=parse(switch)
 check('AVC to HEVC transition does not raise or truncate bridge output',len(switch_tags)==4)
 check('codec transition is separately observable',bs.format_changes==1 and bs.codec_changes==1 and bs.video_codec=='hvc1')
+check('codec transition writes CODEC_CHANGE without stopping the bridge','CODEC_CHANGE' in switch_events)
 
 try:
     FLVBridge().feed(flv(tag(9,0,b'\x90hvc1')))
@@ -142,6 +156,32 @@ try:
 except ValueError:
     truncated=True
 check('truncated Enhanced SequenceStart fails in a controlled way',truncated)
+
+# Metric transitions are inferred from tag bytes/timestamps, never by decoding the picture.
+metric_events=[];records=[tag(9,0,seq('avc1',AVC_A))]
+for ts in range(0,10000,40):
+    frame=1 if ts in (0,2000,4000,5000,6000,7000,8000,9000) else 2
+    payload=(b'x'*100) if ts<5000 else (b'y'*1000)
+    records.append(tag(9,ts,coded('avc1',payload,frame=frame)))
+FLVBridge(user='alice',event_logger=lambda user,event,details:metric_events.append(event)).feed(flv(*records))
+check('byte-level monitor detects a sudden bitrate change','BITRATE_CHANGE' in metric_events)
+check('byte-level monitor detects a keyframe-interval change','KEYFRAME_CHANGE' in metric_events)
+check('AVC and HEVC SPS dimensions are parsed without decoding',
+      video_dimensions('avc1',AVC_A)==(320,240) and video_dimensions('avc1',AVC_B)==(640,360) and
+      video_dimensions('hvc1',HEVC_A)==(320,240) and video_dimensions('hvc1',HEVC_B)==(640,360))
+
+with tempfile.TemporaryDirectory() as mon_dir:
+    mon_path=pathlib.Path(mon_dir)/'logs'/'stream_events.json';mon=StreamMonitor(mon_path)
+    mon.log('alice','CONNECTION_ERROR',{'scope':'youtube_rtmp','url':'secret-url',
+            'stream_key':'secret-key','reason':'failed https://secret-host/live/SECRET'})
+    mon.note_rtmp_open('alice');mon.note_rtmp_open('alice',{'mode':'copy'})
+    saved=json.loads(mon_path.read_text())
+    check('stream event file is valid JSON with the required schema',
+          len(saved)==2 and all(set(('timestamp','broadcaster','event','details'))<=set(x) for x in saved))
+    check('stream monitor never persists URLs, keys or tokens',
+          all(x not in mon_path.read_text() for x in ('secret-url','secret-key','secret-host','SECRET')))
+    check('stream event file is owner-only',mon_path.stat().st_mode&0o777==0o600)
+    check('second outbound publisher open is recorded as RECONNECT',saved[-1]['event']=='RECONNECT')
 
 # FFmpeg 7 is the real outbound middle layer. If available, prove its FLV demux/mux pair writes
 # replacement AVC and HEVC configuration records instead of fixing extradata at startup.
