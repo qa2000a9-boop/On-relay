@@ -62,3 +62,7 @@ PASSWORD=test DATA_DIR="$(mktemp -d)" sh verify.sh
 ```
 
 تفاصيل التشخيص، الأدلة، المخاطر، وخطة التشغيل: [`AUDIT_AR.md`](./AUDIT_AR.md).
+## Privacy Policy & Terms
+This application uses YouTube API Services to allow authenticated users to broadcast live content to their own YouTube channels. 
+- By using this app, users agree to be bound by the [YouTube Terms of Service](https://www.youtube.com/t/terms) and [Google Privacy Policy](https://www.google.com/policies/privacy).
+- We do not store or share personal user data with third parties.
