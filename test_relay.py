@@ -238,6 +238,31 @@ yt.retry['a']=yt._backoff('a')*2
 check('TEST 11 backoff increases', yt._backoff('a')>=2, str(yt._backoff('a')))
 yt.retry['a']=9999
 check('TEST 11 backoff capped', yt._backoff('a')<=yt.retry_max)
+check('reliability selection keeps lower H264 after preferred 720-class source',
+      any(c.get('quality_name')=='sd' for c in yt.video_sources(ranked)),
+      str([c.get('quality_name') for c in yt.video_sources(ranked)]))
+
+# Same-codec lower rendition is spliced without reopening RTMP; quality is restored only on a
+# later natural refresh after the stable hold interval.
+high={'url':'https://x/high.flv','media':'flv','codec':'h264','quality_name':'hd',
+      'resolution':'720x1280','width':720,'height':1280,'label':'hd','brief':'hd 720p H264'}
+low={'url':'https://x/low.flv','media':'flv','codec':'h264','quality_name':'sd',
+     'resolution':'480x854','width':480,'height':854,'label':'sd','brief':'sd 480p H264'}
+_saved_observe,_saved_select=yt._observe,yt._select_source
+yt._observe=lambda *a,**k: {'status':'live','room_id':'1','sources':[high,low]}
+yt._select_source=lambda user,obs: [dict(high,user=user),dict(low,user=user)]
+yt._rendition_pin['adaptive']=yt._source_pin(high)
+chosen=yt._refresh_flv('adaptive',high)
+check('stalled high FLV falls to lower same-codec source in the same publisher',
+      chosen and chosen.get('quality_name')=='sd' and yt._quality_fallback.get('adaptive'),str(chosen))
+os.environ['YOUTUBE_SOURCE_UPGRADE_SECONDS']='60'
+yt._quality_fallback['adaptive']['since']=time.monotonic()-61
+yt._rendition_pin['adaptive']=yt._source_pin(low)
+restored=yt._refresh_flv('adaptive',low)
+check('stable lower source restores preferred quality on a later natural refresh',
+      restored and restored.get('quality_name')=='hd' and 'adaptive' not in yt._quality_fallback,str(restored))
+yt._observe,yt._select_source=_saved_observe,_saved_select
+os.environ.pop('YOUTUBE_SOURCE_UPGRADE_SECONDS',None)
 
 # ---------- unstable source fallback bookkeeping ----------
 yt.mark_unstable('bob', {'quality_name':'origin','media':'flv','codec':'h265','resolution':'1080x1920','brief':'origin 1080p HEVC'}, 'stalled')
@@ -405,7 +430,7 @@ td=pump.split('def _teardown')[1].split('def send')[0]
 check('teardown does not stop supervisor Event', 'stop.set()' not in td and "sess['force_stop']" in td)
 check('send keeps FFmpeg via refresh reattach', 'def _try_reattach' in pump and 'def send(self, user, candidate, destination, stop, refresh=None)' in pump)
 check('sender_loop pins codec family during refresh',
-      'refresh=lambda c=candidate: self._refresh_flv(user,c)' in mgr_src and
+      "refresh=lambda: self._refresh_flv(user,getattr(sender,'current_candidate',None))" in mgr_src and
       'def _refresh_flv(self,user,current=None)' in mgr_src)
 check('no runtime caller restarts output on FormatChanged',
       all('FormatChanged' not in (ROOT/name).read_text() for name in ('app.py','relay.py','youtube_manager.py')))

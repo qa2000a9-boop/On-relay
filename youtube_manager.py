@@ -36,6 +36,10 @@ class ManagedYouTube:
         self._unstable={}
         self._live_confirm={}
         self._rendition_pin={}
+        # A stalled high rendition may fall back to a lower same-codec FLV without closing
+        # FFmpeg/RTMP. Keep the preferred pin so a later *natural* source refresh can restore it
+        # after a long stable interval; never churn a healthy connection merely to gain pixels.
+        self._quality_fallback={}
         self._sender_sticky={}
         self._sender_gop={}
         # Reuse one YouTube broadcast when TikTok moves the streamer to a new session. The stream
@@ -176,7 +180,9 @@ class ManagedYouTube:
                 # Enhanced-RTMP copy fallback when no useful AVC rendition exists.
                 decent=[c for c in h264 if _short(c)>=720]
                 if decent:
-                    supported=decent
+                    # Prefer useful AVC, but retain SD/LD and HEVC behind it. Dropping them
+                    # removed the only working escape when a high rendition/CDN edge stalled.
+                    supported=decent+[c for c in supported if c not in decent]
             out=supported
         else:
             raise RuntimeError('YOUTUBE_VIDEO_MODE يجب أن يكون original أو h264')
@@ -891,19 +897,21 @@ class ManagedYouTube:
                 session_started=time.monotonic()
                 candidates=self._select_source(user,obs)
                 prev=getattr(sender,'current_candidate',None) or {}
-                def _pin(c):
-                    return '|'.join([str(c.get('quality_name') or c.get('label') or '').strip().lower(),
-                                     str(c.get('width') or ''), str(c.get('height') or ''),
-                                     str(c.get('media') or '')])
-                pin=_pin(prev) if any(_pin(prev).split('|')) else (self._rendition_pin.get(user) or '')
+                pin=self._source_pin(prev) if self._source_pin(prev).strip('|') else (self._rendition_pin.get(user) or '')
                 if pin.strip('|') and candidates:
-                    same=[c for c in candidates if _pin(c)==pin]
+                    same=[c for c in candidates if self._source_pin(c)==pin]
                     if same:
                         rest=[c for c in candidates if c not in same]
                         candidates=same+rest
                     else:
-                        self.log(user,'[SOURCE] نُبقي المقاس المقفول؛ لا قفز 1440 بعد فصل المصدر')
-                        stop.wait(self._backoff(user));continue
+                        # The exact rendition vanished. Prefer same-or-lower pixels, but do not
+                        # leave YouTube with no publisher merely to preserve a quality label.
+                        old_pixels=self._source_pixels(prev)
+                        lower=[c for c in candidates if not old_pixels or
+                               (self._source_pixels(c) and self._source_pixels(c)<=old_pixels)]
+                        higher=[c for c in candidates if c not in lower]
+                        candidates=lower+higher
+                        self.log(user,'[SOURCE] المصدر المثبت اختفى؛ نجرب جودة مساوية/أقل بدل ترك يوتيوب متوقفًا')
                 if not candidates:
                     self.log(user,'لا مرشح فيديو صالح لهذه الدورة؛ سيُحدَّث المصدر تلقائيًا')
                     stop.wait(self._backoff(user));continue
@@ -917,9 +925,9 @@ class ManagedYouTube:
                     try:
                         self.log(user,'[RELAY] @%s starting (%s)'%(user,self._source_brief(candidate)))
                         if sender.send(user,candidate,destination,stop,
-                                       refresh=lambda c=candidate: self._refresh_flv(user,c)):
+                                       refresh=lambda: self._refresh_flv(user,getattr(sender,'current_candidate',None))):
                             sent=True
-                            self._rendition_pin[user]=_pin(candidate)
+                            self._rendition_pin[user]=self._source_pin(getattr(sender,'current_candidate',None) or candidate)
                             sender.lock_gold(candidate)
                             gw,gh=int(getattr(sender,'_gop_w',0) or 0), int(getattr(sender,'_gop_h',0) or 0)
                             if gw>=16 and gh>=16:
@@ -1145,6 +1153,15 @@ class ManagedYouTube:
         return '|'.join([str(c.get('quality_name') or ''), str(c.get('media') or ''),
                          str(c.get('codec') or ''), str(c.get('resolution') or '')])
     @staticmethod
+    def _source_pin(c):
+        c=c or {}
+        return '|'.join([str(c.get('quality_name') or c.get('label') or '').strip().lower(),
+                         str(c.get('width') or ''),str(c.get('height') or ''),str(c.get('media') or '')])
+    @staticmethod
+    def _source_pixels(c):
+        try:return max(0,int((c or {}).get('width') or 0))*max(0,int((c or {}).get('height') or 0))
+        except (TypeError,ValueError):return 0
+    @staticmethod
     def _codec_family(c):
         text=(str((c or {}).get('codec') or '')+' '+str((c or {}).get('label') or '')).lower()
         if any(x in text for x in ('h265','hevc','hvc1','265')):return 'h265'
@@ -1158,11 +1175,12 @@ class ManagedYouTube:
         self._unstable.setdefault(user,set()).add(key)
         self.log(user,'[SOURCE] @%s source %s unstable%s'%(user,self._source_brief(candidate),(' — '+why) if why else ''))
     def _refresh_flv(self,user,current=None):
-        """Fresh same-codec FLV for splicing into the existing FFmpeg stdin.
+        """Splice a fresh same-codec FLV into the existing FFmpeg/RTMP publisher.
 
-        HLS cannot be spliced into ``pipe:0``. FFmpeg 7 models a late AVC↔HEVC change as a new
-        AVStream that an already-open output map cannot add, so refresh may change decoder
-        configuration/resolution but never codec family.
+        Prefer a fresh URL for the pinned rendition. If TikTok still returns the exact stalled
+        URL, fall down to the nearest lower rendition instead of freezing viewers or reopening
+        YouTube. After a long stable interval, a later natural refresh may restore the preferred
+        rendition. HLS and H.264↔H.265 changes cannot be spliced into this open FFmpeg map.
         """
         self._held.pop(user, None)
         self._skip_hold.add(user)
@@ -1172,6 +1190,9 @@ class ManagedYouTube:
             return None
         if (obs or {}).get('status')!='live':
             return None
+        # We are already inside a three-second source gap. Probing every rendition serially can
+        # add 15–60 seconds of black screen; the relay opens the selected URL immediately anyway.
+        self._skip_probe_once[user]=True
         ordered=self._select_source(user, obs) or []
         family=self._codec_family(current)
         if family:
@@ -1179,19 +1200,57 @@ class ManagedYouTube:
             if not ordered:
                 self.log(user,'[SOURCE] لا نُدخل تبدل H.264/H.265 في خريطة FFmpeg مفتوحة؛ ننتظر نفس الترميز')
                 return None
-        def _pin(c):
-            return '|'.join([str(c.get('quality_name') or c.get('label') or '').strip().lower(),
-                             str(c.get('width') or ''), str(c.get('height') or ''),
-                             str(c.get('media') or '')])
-        pin=self._rendition_pin.get(user) or ''
-        if pin.strip('|'):
-            same=[c for c in ordered if _pin(c)==pin]
-            if same:
-                ordered=same
-        for c in ordered:
-            if c.get('media')!='hls' and c.get('url'):
-                return c
-        return None
+        flv=[c for c in ordered if c.get('media')!='hls' and c.get('url')]
+        if not flv:return None
+        pin=self._source_pin(current)
+        if not pin.strip('|'):pin=self._rendition_pin.get(user) or ''
+        now=time.monotonic();state=self._quality_fallback.get(user) or {}
+        try:upgrade_after=max(60.0,float(os.getenv('YOUTUBE_SOURCE_UPGRADE_SECONDS','300')))
+        except (TypeError,ValueError):upgrade_after=300.0
+
+        # Restore quality only while we already have to refresh a source. Deliberately do not
+        # close a healthy lower feed just to gain pixels: continuity has priority over sharpness.
+        if state and now-float(state.get('since') or now)>=upgrade_after:
+            better=[c for c in flv if self._source_pin(c)==state.get('preferred_pin')]
+            if better:
+                chosen=better[0];self._quality_fallback.pop(user,None)
+                self._rendition_pin[user]=self._source_pin(chosen)
+                log_event(user,'SOURCE_CHANGE',{'reason':'stable_quality_restore',
+                    'old_quality':str((current or {}).get('quality_name') or ''),
+                    'new_quality':str(chosen.get('quality_name') or ''),
+                    'old_width':(current or {}).get('width'),'old_height':(current or {}).get('height'),
+                    'new_width':chosen.get('width'),'new_height':chosen.get('height'),
+                    'codec':self._codec_family(chosen),'outbound_rtmp_reused':True})
+                return chosen
+
+        same=[c for c in flv if self._source_pin(c)==pin] if pin.strip('|') else []
+        current_url=str((current or {}).get('url') or '')
+        fresh_same=[c for c in same if str(c.get('url') or '')!=current_url]
+        if fresh_same:
+            chosen=fresh_same[0];self._rendition_pin[user]=self._source_pin(chosen)
+            return chosen
+
+        # The pinned URL itself is still the one that just stopped producing bytes. Choose the
+        # best same-codec rendition that is no larger; only use a larger one when nothing else
+        # exists, because some moving picture is safer than a dead publisher.
+        alternatives=[c for c in flv if self._source_pin(c)!=pin]
+        pixels=self._source_pixels(current)
+        lower=[c for c in alternatives if not pixels or (self._source_pixels(c) and self._source_pixels(c)<pixels)]
+        chosen=(lower or alternatives or same)[0] if (lower or alternatives or same) else None
+        if not chosen:return None
+        chosen_pin=self._source_pin(chosen)
+        if chosen_pin!=pin:
+            self._quality_fallback[user]={'preferred_pin':state.get('preferred_pin') or pin,
+                                          'since':state.get('since') or now}
+            self._rendition_pin[user]=chosen_pin
+            log_event(user,'SOURCE_CHANGE',{'reason':'stalled_rendition_fallback',
+                'old_quality':str((current or {}).get('quality_name') or ''),
+                'new_quality':str(chosen.get('quality_name') or ''),
+                'old_width':(current or {}).get('width'),'old_height':(current or {}).get('height'),
+                'new_width':chosen.get('width'),'new_height':chosen.get('height'),
+                'codec':self._codec_family(chosen),'outbound_rtmp_reused':True})
+            self.log(user,'[SOURCE] المصدر المثبت صامت؛ هبوط إلى %s داخل جلسة يوتيوب نفسها'%self._source_brief(chosen))
+        return chosen
     def _select_source(self,user,obs):
         """All relayable renditions, stable first. Never drop a working lower-quality source."""
         candidates=self.video_sources(obs.get('sources') or [])
@@ -1607,6 +1666,7 @@ class ManagedYouTube:
                 self.log(user,'[RELAY] @%s stopping (TikTok LIVE ended)'%user)
                 self._unstable.pop(user,None)
                 self._rendition_pin.pop(user,None)
+                self._quality_fallback.pop(user,None)
                 self._sender_sticky.pop(user,None)
                 self._sender_gop.pop(user,None)
                 self._live_confirm.pop(user,None)
