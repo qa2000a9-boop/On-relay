@@ -1873,6 +1873,17 @@ class ManagedYouTube:
             self.stream_health(key,user,ev)
             return
 
+        if life in ('liveStarting','testStarting'):
+            # YouTube completes this transition only while ingest stays active. Stopping
+            # FFmpeg here created a deadlock: liveStarting -> stop -> no frames -> never live.
+            # Resume/keep the SAME owned publisher and poll; do not repeat transition POSTs
+            # or apply the pre-start timeout to an already accepted transition.
+            self.start_sender(key)
+            self.event_update(key,phase='starting')
+            self.event_note(key,'يوتيوب يُكمل مرحلة بدء الحدث؛ نُبقي الإرسال حتى تأكيد الحالة المباشرة')
+            self.stream_health(key,user,ev)
+            return
+
         # life is expected to be 'ready' or 'testing' for a newly bound event
         if life not in ('ready','testing'):
             # 'created' etc. -> ingest not yet receivable, don't push (prevents 187)

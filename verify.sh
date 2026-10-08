@@ -28,6 +28,7 @@ python3 test_regressions.py "$ROOT"
 python3 test_relay.py "$ROOT"
 python3 test_source_reconnect.py "$ROOT"
 python3 test_ingest_routes.py "$ROOT"
+python3 test_transition_ingest.py "$ROOT"
 python3 test_flv_bridge.py "$ROOT"
 python3 test_completion.py "$ROOT"
 # Optional heavy tests when ffmpeg exists
