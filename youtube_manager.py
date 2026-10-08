@@ -1215,12 +1215,27 @@ class ManagedYouTube:
         YouTube. After a long stable interval, a later natural refresh may restore the preferred
         rendition. HLS and H.264↔H.265 changes cannot be spliced into this open FFmpeg map.
         """
-        self._held.pop(user, None)
-        self._skip_hold.add(user)
-        try:
-            obs=self._observe(user, force=True, bypass_throttle=True, allow_hold=False)
-        except Exception:
-            return None
+        # A normal CDN EOF is not evidence that its signed URL expired. The manager
+        # already refreshes live observations continuously. Try a recent verified same-codec
+        # source first instead of blocking this publisher on 20s metadata requests while
+        # YouTube starves. Stale/absent/incompatible snapshots still force a fresh lookup.
+        obs=None
+        held=self._held.get(user)
+        family=self._codec_family(current)
+        if held and self.hold_seconds>0 and time.monotonic()-held[0]<=min(45.0,self.hold_seconds):
+            cached=held[1] or {}
+            if cached.get('status')=='live' and any(
+                    c.get('url') and c.get('media')!='hls' and
+                    (not family or self._codec_family(c)==family)
+                    for c in self.video_sources(cached.get('sources') or [])):
+                obs=cached
+        if obs is None:
+            self._held.pop(user, None)
+            self._skip_hold.add(user)
+            try:
+                obs=self._observe(user, force=True, bypass_throttle=True, allow_hold=False)
+            except Exception:
+                return None
         if (obs or {}).get('status')!='live':
             return None
         # We are already inside a three-second source gap. Probing every rendition serially can

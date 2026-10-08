@@ -351,7 +351,7 @@ class Sender:
         an already-open live event is exactly the flash that only a YouTube-app restart
         clears for existing viewers.
         """
-        if int(getattr(self, '_gop_w', 0) or 0) >= 16:
+        if int(getattr(self, '_gop_w', 0) or 0) >= 32:
             return (self._gop_w, self._gop_h)
         if candidate and not (w and h):
             try:
@@ -364,7 +364,7 @@ class Sender:
         except (TypeError, ValueError):
             w = h = 0
         w, h = w - w % 2, h - h % 2
-        if w >= 16 and h >= 16:
+        if w >= 32 and h >= 32:
             w, h = self.youtube_safe_size(w, h)
             self._gop_w, self._gop_h = w, h
         return (int(getattr(self, '_gop_w', 0) or 0), int(getattr(self, '_gop_h', 0) or 0))
@@ -381,8 +381,8 @@ class Sender:
             w, h = int(w or 0), int(h or 0)
         except (TypeError, ValueError):
             return 0, 0
-        if w < 16 or h < 16:
-            return w, h
+        if w < 32 or h < 32:
+            return 0, 0  # TikTok may begin with a 16x16 placeholder configuration.
         short, long_ = min(w, h), max(w, h)
         portrait = h >= w
         if short <= 720 and long_ >= 1280:
@@ -468,15 +468,12 @@ class Sender:
             video=['-c:v','copy']
         else:
             if mode=='matchgop':
-                w=int((candidate or {}).get('width') or 0); h=int((candidate or {}).get('height') or 0)
-                w,h=w-w%2,h-h%2
-                if not getattr(self,'_gop_w',0) and w>=16 and h>=16:
-                    self._gop_w,self._gop_h=w,h
-                cw,ch=int(getattr(self,'_gop_w',0) or w), int(getattr(self,'_gop_h',0) or h)
-                if cw>=16 and ch>=16:
-                    vf=self.canvas(cw,ch)
-                else:
-                    vf='scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1,format=yuv420p'
+                self.lock_gold(candidate)
+                if not self._gop_w or not self._gop_h:
+                    # A 16x16 startup header is not the player's real canvas. Unknown
+                    # dimensions still need a constant output, not a reinitializing scale.
+                    self._gop_w,self._gop_h=720,1280
+                vf=self.canvas(self._gop_w,self._gop_h)
                 bitrate=os.getenv('VIDEO_BITRATE','').strip() or '4500k'
             else:
                 width,height,bitrate=(1080,1920,'6000k') if mode=='fixed1080' else (720,1280,'4000k')
@@ -638,7 +635,7 @@ class Sender:
         except BaseException as e:          # تُعاد رفعها في خيط الضخّ لتُصنَّف هناك
             out.put(e)
 
-    def _pump_source(self, response, p, bridge, stop, sess, read_timeout, retries):
+    def _pump_source(self, response, p, bridge, stop, sess, read_timeout, retries, cancel=None):
         """نقل بايتات تيك توك إلى FFmpeg في خيط مستقل، مع تسجيل زمن آخر وصول فعلي.
 
         القراءة هنا هي مصدر الحقيقة: `poll()` الخاص بـ FFmpeg يبقى ناجحًا وهو جالس ينتظر
@@ -649,7 +646,8 @@ class Sender:
         chunk_wait = min(read_timeout, max(1.0, self._stall_seconds() / 3.0)) if self._stall_seconds() else read_timeout
         pending = None
         reader = None
-        while not stop.is_set() and not sess['force_stop'] and not sess.get('swap_source'):
+        while (not stop.is_set() and not sess['force_stop'] and not sess.get('swap_source')
+               and not (cancel and cancel.is_set())):
             if time.monotonic() > deadline:
                 sess['error'] = 'انتهت مهلة الجلسة القصوى (%ds)' % int(sess['max_seconds'])
                 return
@@ -665,12 +663,17 @@ class Sender:
             try:
                 got = pending.get(timeout=chunk_wait)
             except queue.Empty:
+                if stop.is_set() or sess['force_stop'] or sess.get('swap_source') or (cancel and cancel.is_set()):
+                    return
                 silent = time.monotonic() - sess['last']
                 if self._stall_seconds() and silent > self._stall_seconds():
                     sess['error'] = 'صمت من تيك توك (%.0f ث بلا بايت)' % silent
                     return
                 continue
             pending = None
+            # A late result from the old HTTP reader cannot mutate the replacement pump.
+            if stop.is_set() or sess['force_stop'] or sess.get('swap_source') or (cancel and cancel.is_set()):
+                return
             if isinstance(got, BaseException):
                 e = got
                 if self._is_timeout(e) and not sess['force_stop']:
@@ -728,13 +731,17 @@ class Sender:
         Returns (new_response, new_pump) or None. Viewer cuts come from killing FFmpeg, not from
         a 1–2 s TikTok URL refresh into the same process.
         """
-        if not refresh or p is None or p.stdin is None or p.poll() is not None:
+        if (not refresh or p is None or p.stdin is None or p.poll() is not None
+                or stop.is_set() or sess.get('force_stop')):
             return None
         if int(sess.get('reattaches') or 0) >= 24:
             return None
         sess['swapping'] = True
         sess['swap_source'] = True
         sess['swap_started'] = time.monotonic()
+        old_cancel = sess.get('pump_cancel')
+        if old_cancel is not None:
+            old_cancel.set()
         try:
             if response:
                 try:
@@ -743,12 +750,18 @@ class Sender:
                     pass
             if pump is not None:
                 pump.join(timeout=float(os.getenv('YOUTUBE_PUMP_JOIN_SECONDS', '2')))
+                if pump.is_alive():
+                    self.log(user, '[RELAY] قارئ المصدر السابق لم يتوقف؛ لا نشارك معه الجسر أو أنبوب FFmpeg')
+                    return None
+            if stop.is_set() or sess.get('force_stop'):
+                return None
             try:
                 cand = refresh()
             except Exception as e:
                 self.log(user, '[RELAY] تعذر رصد مصدر بديل دون قطع يوتيوب (%s)' % type(e).__name__)
                 return None
-            if not cand or cand.get('media') == 'hls' or not cand.get('url'):
+            if (not cand or cand.get('media') == 'hls' or not cand.get('url')
+                    or stop.is_set() or sess.get('force_stop') or p.poll() is not None):
                 return None
             try:
                 new_resp = requests.get(cand['url'],
@@ -759,19 +772,34 @@ class Sender:
             except Exception as e:
                 self.log(user, '[RELAY] فشل فتح مصدر تيك توك البديل (%s)' % type(e).__name__)
                 return None
+            if stop.is_set() or sess.get('force_stop') or p.poll() is not None:
+                new_resp.close()
+                return None
             bridge.reconnect()
             sess['ended'] = False
             sess['error'] = ''
             sess['stall_reason'] = ''
-            sess['force_stop'] = False
             sess['timeouts'] = 0
             # Do not bump sess['last'] here: that hid 40–57s of silence from the
             # 12s stall watchdog (measured @vimtoo.2: out frozen, age 42–57, yh still good).
             sess['reattaches'] = int(sess.get('reattaches') or 0) + 1
             self.current_candidate = cand
             self.set(source=cand.get('label') or cand.get('brief') or '', stalled=False)
+            try:
+                grace = max(0.5, min(5.0, float(os.getenv('YOUTUBE_REATTACH_GRACE_SECONDS', '2'))))
+            except (TypeError, ValueError):
+                grace = 2.0
+            limit = self._stall_seconds()
+            if limit:
+                grace = min(grace, max(0.5, limit / 2.0))
+            sess['reattach_not_before'] = time.monotonic() + grace
+            new_cancel = threading.Event()
+            sess['pump_cancel'] = new_cancel
+            # Clear the OLD reader's handover flag BEFORE starting its replacement. If
+            # start() schedules the new target immediately, a true flag kills it unread.
+            sess['swap_source'] = False
             new_pump = threading.Thread(target=self._pump_source,
-                                        args=(new_resp, p, bridge, stop, sess, read_timeout, retries),
+                                        args=(new_resp, p, bridge, stop, sess, read_timeout, retries, new_cancel),
                                         daemon=True)
             new_pump.start()
             self.log(user, '[RELAY] أُعيد توصيل تيك توك على نفس جلسة يوتيوب — بلا قتل FFmpeg')
@@ -970,8 +998,9 @@ class Sender:
             threading.Thread(target=read_progress, daemon=True).start()
             pump = None
             if response is not None:
+                sess['pump_cancel'] = threading.Event()
                 pump = threading.Thread(target=self._pump_source,
-                                        args=(response, p, bridge, stop, sess, read_timeout, retries),
+                                        args=(response, p, bridge, stop, sess, read_timeout, retries, sess['pump_cancel']),
                                         daemon=True)
                 pump.start()
             # ---- الحارس: لا تعتمد على poll() ولا على رمز الخروج ----
@@ -986,6 +1015,20 @@ class Sender:
                 # في HLS يستحيل القياس إلا على FFmpeg (هو من يفتح القائمة)، فنقبل تقدّمه.
                 _fresh = (sess['ff_last'] if response is None else sess['last'])
                 swap_for = (now - float(sess.get('swap_started') or 0)) if sess.get('swapping') else 0.0
+                # Give a newly opened HTTP source time to deliver its first actual bytes.
+                # Do not alter sess['last']: source age remains honest while we wait.
+                recent_attach = now < float(sess.get('reattach_not_before') or 0)
+                tried_reattach = False
+                source_done = response is not None and (sess.get('ended') or sess.get('error') or
+                              (pump is not None and not pump.is_alive()))
+                if (source_done and not recent_attach and not sess.get('force_stop')
+                        and not sess.get('writing') and not sess.get('output_failure')):
+                    tried_reattach = True
+                    attached = self._try_reattach(user, p, bridge, sess, stop, refresh,
+                                                  read_timeout, retries, response, pump)
+                    if attached:
+                        response, pump = attached
+                        continue
                 # swapping must not disable the stall watchdog for longer than the stall
                 # limit: refresh()+HTTP open was measured at 40–57s of frozen viewers.
                 if self._recovering_copy:
@@ -1001,21 +1044,26 @@ class Sender:
                         self.sticky_mode=None
                         self.sticky_since=0.0
                         self._recovering_copy=False
-                if (stall_limit and now - _fresh > 3 and not sess.get('swapping')
+                if (stall_limit and now - _fresh > 3 and not recent_attach and not tried_reattach
+                        and not sess.get('force_stop')
+                        and not sess.get('swapping')
                         and not sess.get('swap_source') and not sess.get('writing')
                         and not sess.get('output_failure')):
+                    tried_reattach = True
                     attached = self._try_reattach(user, p, bridge, sess, stop, refresh,
                                                   read_timeout, retries, response, pump)
                     if attached:
                         response, pump = attached
                         continue
-                if stall_limit and now - _fresh > stall_limit and (not sess.get('swapping') or swap_for > stall_limit):
+                if (stall_limit and now - _fresh > stall_limit and
+                        (not recent_attach or sess.get('output_failure') or sess.get('writing')) and
+                        (not sess.get('swapping') or swap_for > stall_limit)):
                     # A full stdin pipe proves the source delivered a chunk but FFmpeg stopped
                     # consuming it. Reopening TikTok cannot repair a blocked RTMPS output.
                     if sess.get('writing') or sess.get('output_failure'):
                         self.last_failure_side = 'output'
                         sess['output_failure'] = True
-                    else:
+                    elif not tried_reattach:
                         attached = self._try_reattach(user, p, bridge, sess, stop, refresh,
                                                       read_timeout, retries, response, pump)
                         if attached:
@@ -1051,10 +1099,10 @@ class Sender:
                     break
                 if now - progress['last'] > progress_limit:
                     raise SourceStalled('لم يتقدّم FFmpeg منذ %.0f ث' % (now - progress['last']))
-                if sess['ended'] and not sess['error']:
+                if sess['ended'] and not sess['error'] and not recent_attach:
                     self.log(user, '[MONITOR] أغلق تيك توك الاستجابة؛ الجلسة تُعاد من جديد')
                     break
-                if sess['error']:
+                if sess['error'] and not recent_attach:
                     raise SourceStalled(sess['error'])
                 if response is not None and now >= next_report:
                     # بمعدل مضبوط: لا logging لكل بايت (كان سيملأ السجل في دقائق).
@@ -1062,7 +1110,7 @@ class Sender:
                     self.log(user, '[WATCHDOG] المصدر يعمل؛ آخر بايت قبل %.0f ث، خرج %.1f ث'
                              % (now - sess['last'], max(0, progress['seconds'])))
                 if pump is not None and not pump.is_alive() and response is not None and not stop.is_set():
-                    if sess['force_stop'] or sess['error'] or sess['ended']:
+                    if sess['force_stop'] or ((sess['error'] or sess['ended']) and not recent_attach):
                         break
                 time.sleep(1)
         except (OSError, ValueError) as e:
