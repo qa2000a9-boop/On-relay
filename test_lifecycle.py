@@ -165,6 +165,13 @@ mgr.journal.change(lambda d: d['events'].update({key: {
     'phase': 'live', 'youtube_status': 'live', 'created_at': time.time(), 'was_live': True,
     'create_pending': False, 'note': '', 'last_poll': time.time()}}))
 mgr.destinations['u7'] = 'rtmps://example.invalid/y'      # وجهة وهمية عمدًا: لا نريد اتصال يوتيوب
+# Publishing failure now invalidates the cached ingest. Keep this local media lifecycle
+# fixture isolated: restoring that fake ingest must never call the real OAuth API.
+_lifecycle_ensure_stream = mgr.ensure_stream
+def _local_lifecycle_ingest(user):
+    mgr.destinations[user] = 'rtmps://example.invalid/y'
+    return {}
+mgr.ensure_stream = _local_lifecycle_ingest
 # لماذا لا نطلب out_time هنا: مقياس محلي — مع وجهة لا تُفتح، `-timeshift 10` كان يُقدّم
 # out_time_us من مخزن fifo (8.4 ث في 8 ث) بينما `-timeshift 0` يبقى على 0.0. أي أن تقدّم
 # الوقت كان يخبر عن «كم حُجز» لا عن «كم سُلّم». فالأمانة في هذه الحالة هي الصفر.
@@ -253,6 +260,9 @@ check('K: إشارة offline الأولى مميزة في السجل عن صمت
 for e in list(mgr.senders.values()):
     e['stop'].set()
     e['sender'].terminate()
+for _lifecycle_key in list(mgr.senders):
+    mgr.stop_sender(_lifecycle_key)
+mgr.ensure_stream = _lifecycle_ensure_stream
 
 # ── L) التطبيق يستورد، ونقاط الحالة تعمل بعد التعديل ───────────────────────────────
 r = subprocess.run([sys.executable, '-c',

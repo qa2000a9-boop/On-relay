@@ -307,6 +307,10 @@ class ManagedYouTube:
         channels=result.get('items',[])
         if len(channels)!=1:raise RuntimeError('لم نجد قناة واحدة مفوضة؛ أعد OAuth واختر قناة يوتيوب الصحيحة')
         channel={'id':channels[0]['id'],'title':channels[0]['snippet']['title']}
+        # Validate the explicit confirmation BEFORE changing any journal state, including
+        # first-time setup. A token rotated between check and confirm must fail closed.
+        if expected is not None and expected!=channel['id']:
+            raise ValueError('القناة المفوضة لا تطابق آخر فحص؛ افحص OAuth والقناة مجددًا وأكّد القناة الصحيحة')
         old=self.journal.read()['channel']
         if old and old['id']!=channel['id']:
             # التبديل المتعمد فقط: تمرير معرف القناة الجديدة نفسه في /api/youtube/start
@@ -324,24 +328,42 @@ class ManagedYouTube:
         self.journal.change(lambda d:d.update(channel=channel))
         return channel
     def _migrate_channel(self,old,new):
-        # أحداث القناة السابقة بلا معنى هنا: broadcast_id ومفاتيح الإرسال تخص القناة
-        # القديمة، وأي تعديل عليها بالتوكن الجديد سيرفض أو يخطئ. أرشفة محلية صادقة
-        # (بلا حذف/تعديل بعيد — التزامنا الثابت) وتسجيد المصادر القديمة.
+        # Stop before removing events: stop_sender needs their username to release the old
+        # RelayHub slot. Never carry an old channel's cached RTMPS destination into the new one.
+        for key in list(self.senders):
+            if not self.stop_sender(key):
+                raise RuntimeError('تعذر إيقاف مرسل القناة السابقة؛ لم تُعتمد القناة الجديدة')
         d=self.journal.read();_n=len(d['events'])
         def change(dd):
+            # Legacy history belonged to the channel recorded at the time of this switch.
+            # Retain it, but it must not block/resume the same TikTok room on a new channel.
+            for entry in dd['history']:
+                entry.setdefault('channel_id',old['id'])
             for ev in dd['events'].values():
                 dd['history'].append({'session_key':ev.get('session_key',''),'broadcast_id':ev.get('broadcast_id'),
+                    'channel_id':old['id'],
                     'title':ev.get('title',''),'username':ev.get('username',''),'nickname':ev.get('nickname',''),
-                    'note':'تبديل القناة المفوضة؛ الحدث كان يخص القناة السابقة ('+str((old or {}).get('title') or (old or {}).get('id',''))+')',
+                    'note':'تبديل القناة المفوضة؛ الحدث كان يخص القناة السابقة ('+str(old.get('title') or old['id'])+')',
                     'outcome':'local_cancelled_channel_switch','ended_at':time.time()})
-            dd['events']={}
-            dd['streams']={}
+            dd.update(channel=dict(new),enabled=False,events={},streams={})
+        # One atomic journal replacement; no YouTube event update/delete/transition call.
         self.journal.change(change)
-        for key in list(self.senders):self.stop_sender(key)
-        self.log('youtube','تم اعتماد قناة جديدة («%s» بدل «%s») بتأكيدك الصريح: أُرشفت %d حدثًا للقناة السابقة محليًا بلا أي تعديل بعيد، وسُجّدت مصادرها القديمة'%(new.get('title',''),(old or {}).get('title',''),_n))
+        self.destinations.clear();self._blocked403.clear();self.retry.clear()
+        self.clear_pacing(None,'تبديل القناة المفوضة')
+        self.last_logged=None
+        self.set_status('القناة الجديدة معتمدة؛ الأتمتة معطلة حتى تفعيلها')
+        self.log('youtube','تم اعتماد قناة جديدة («%s» بدل «%s») بتأكيدك الصريح: أُرشفت %d حدثًا للقناة السابقة محليًا بلا أي تعديل بعيد، وأُسقطت مصادرها القديمة'%(new.get('title',''),old.get('title',''),_n))
     def check(self):
         # الفحص بلاغٌ لا اعتماد: يعيد القناة الجديدة (+ السابقة) ويبقي التوقف الآمن قائمًا
         with self.operations:return self.check_channel(report_only=True)
+    def confirm_channel(self,expected_channel):
+        """Explicitly adopt the checked channel without starting a broadcast.
+
+        Switching pauses automation; same-channel confirmation preserves its current state.
+        """
+        if not expected_channel:raise ValueError('افحص OAuth والقناة أولًا')
+        with self.operations:
+            return self.check_channel(allow_switch=True,expected=expected_channel)
     def settings(self,values):
         with self.operations:
             d=self.journal.read()
@@ -523,6 +545,17 @@ class ManagedYouTube:
         return stream
 
     # ---------- events ----------
+    @staticmethod
+    def _history_on_channel(entry,channel):
+        # Untagged legacy entries belong to the current channel until the first switch.
+        return not entry.get('channel_id') or entry['channel_id']==(channel or {}).get('id')
+    def _history_entry(self,key,d=None):
+        if d is None:d=self.journal.read()
+        return next((h for h in d['history'] if h.get('session_key')==key
+                     and self._history_on_channel(h,d.get('channel'))),None)
+    def _forget_history(self,key):
+        self.journal.change(lambda d:d.update(history=[h for h in d['history']
+            if h.get('session_key')!=key or not self._history_on_channel(h,d.get('channel'))]))
     def open_event(self,user,observation):
         d=self.journal.read();key=user+':'+observation['room_id']
         # قفل رفض 403 يُفحص أولًا: بعد الإغلاق يبقى المفتاح في history والفحص اللاحق كان
@@ -531,7 +564,7 @@ class ManagedYouTube:
         if block and time.monotonic()-block<float(os.getenv('YOUTUBE_403_BLOCK_SECONDS','600')):
             self._skip_note(user,'يوتيوب رفض إنشاء حدث لهذه الجلسة (403) مؤخرًا؛ ننتظر %d ث قبل المحاولة من جديد'%int(float(os.getenv('YOUTUBE_403_BLOCK_SECONDS','600'))-(time.monotonic()-block)))
             return False
-        if key in d['events'] or any(h['session_key']==key for h in d['history']):return False
+        if key in d['events'] or self._history_entry(key,d) is not None:return False
         dt=datetime.now(ZoneInfo('Asia/Baghdad'));settings=d['settings']
         nickname=str(observation.get('nickname') or '').strip()
         live_title=str(observation.get('live_title') or '').strip()
@@ -592,7 +625,7 @@ class ManagedYouTube:
             if ev is None:return
             d['history'].append({'session_key':ev['session_key'],'broadcast_id':ev['broadcast_id'],
                 'title':ev['title'],'username':ev['username'],'nickname':ev.get('nickname',''),
-                'note':ev.get('note','')})
+                'channel_id':(d.get('channel') or {}).get('id'),'note':ev.get('note','')})
             d['history'][-1].update(outcome=outcome,ended_at=time.time())
             del d['history'][:-40]
         self.journal.change(change)
@@ -1291,6 +1324,7 @@ class ManagedYouTube:
         return usable
     def _republish_allowed(self,key,entry):
         """True when the earlier broadcast of this very session is over (so re-publishing is right)."""
+        if not self._history_on_channel(entry,self.journal.read().get('channel')):return True
         if time.time()-float(entry.get('ended_at') or 0)<float(os.getenv('YOUTUBE_REPUBLISH_AFTER','120')):
             return False                     # too soon: the old session may still be settling
         bid=entry.get('broadcast_id')
@@ -1308,6 +1342,7 @@ class ManagedYouTube:
         _republish_allowed refuses a second event, and nobody reattaches a publisher.
         Restore the same broadcast_id so the watch URL does not change.
         """
+        if not self._history_on_channel(entry,self.journal.read().get('channel')):return False
         if not obs.get('room_id'):return False
         key=user+':'+str(obs.get('room_id') or '')
         if self.journal.read()['events'].get(key):
@@ -1347,7 +1382,8 @@ class ManagedYouTube:
             'resume_trusted':True}
         def change(d):
             d['events'][key]=ev
-            d['history']=[h for h in d['history'] if h.get('session_key')!=key]
+            d['history']=[h for h in d['history'] if h.get('session_key')!=key
+                          or not self._history_on_channel(h,d.get('channel'))]
         self.journal.change(change)
         try:self.ensure_stream(user)
         except Exception as e:
@@ -1410,15 +1446,15 @@ class ManagedYouTube:
             if self.max_events>0 and len(d['events'])>=self.max_events:
                 return False
             key=user+':'+str(obs['room_id'])
-            entry=next((h for h in d['history'] if h.get('session_key')==key),None)
+            entry=self._history_entry(key,d)
             if entry is not None:
                 if not self._republish_allowed(key,entry):
                     if self._resume_archived_event(user,obs,entry):
                         return True
-                    self.journal.change(lambda dd:dd.update(history=[h for h in dd['history'] if h.get('session_key')!=key]))
+                    self._forget_history(key)
                     self.log(user,'[RELAY] @%s archived YouTube event not resumable; opening a new event'%user)
                 else:
-                    self.journal.change(lambda dd:dd.update(history=[h for h in dd['history'] if h.get('session_key')!=key]))
+                    self._forget_history(key)
             found=self._find_open_broadcast(user)
             if found:
                 fake={'broadcast_id':found.get('id'),'nickname':user,
@@ -1528,7 +1564,7 @@ class ManagedYouTube:
             self.last_seen_status[user]=obs['status']
             key=user+':'+obs['room_id']
             if key in d['events']:continue
-            entry=next((h for h in d['history'] if h.get('session_key')==key),None)
+            entry=self._history_entry(key,d)
             if entry is not None:
                 # The history entry stops a *duplicate* broadcast of one session. It must not
                 # keep a broadcaster off the air after the earlier broadcast died: an app
@@ -1540,10 +1576,10 @@ class ManagedYouTube:
                         continue
                     # Resume failed (API error, missing marker). Do not leave TikTok LIVE
                     # with no publisher: drop the history lock and open a new event.
-                    self.journal.change(lambda dd:dd.update(history=[h for h in dd['history'] if h.get('session_key')!=key]))
+                    self._forget_history(key)
                     self.log(user,'[RELAY] @%s archived YouTube event not resumable; opening a new event'%user)
                 else:
-                    self.journal.change(lambda dd:dd.update(history=[h for h in dd['history'] if h.get('session_key')!=key]))
+                    self._forget_history(key)
                     self.log(user,'بثّ سابق لنفس الجلسة انتهى؛ نعيد نشر الجلسة الحالية على يوتيوب')
             # Fast confirmation: one extra fresh read in this same cycle (no extra interval).
             try:

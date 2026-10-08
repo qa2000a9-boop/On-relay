@@ -919,6 +919,14 @@ def youtube_check():
         from youtube_api import APIError
         msg=str(e) if isinstance(e,(APIError,RuntimeError,ValueError)) else 'تعذر فحص تفويض يوتيوب'
         raise HTTPException(400,msg)
+@app.post('/api/youtube/channel')
+def youtube_confirm_channel(a:YouTubeStart):
+    # Explicit channel adoption is separate from starting any public broadcast.
+    try:return {'ok':True,'channel':youtube.confirm_channel(a.channel_id)}
+    except Exception as e:
+        from youtube_api import APIError
+        msg=str(e) if isinstance(e,(APIError,RuntimeError,ValueError)) else 'تعذر اعتماد قناة يوتيوب'
+        raise HTTPException(400,msg)
 @app.post('/api/youtube/settings')
 def youtube_settings(a:YouTubeSettings):
     try:youtube.settings(a.model_dump())

@@ -24,7 +24,7 @@ Secrets handling
 Tokens are never logged, never returned by any API response, and never written
 into the recordings directory. Every outward-facing string is masked.
 """
-import json, os, re, threading
+import json, os, re, threading, time
 from pathlib import Path
 
 # Account data-centre cookie; only used when a session id is present.
@@ -95,6 +95,39 @@ def _env(name):
 # --------------------------------------------------------------------------- #
 # parsing
 # --------------------------------------------------------------------------- #
+def _json_cookie_pairs(text):
+    """Flatten a browser cookie export for TikTok's www endpoints, not other sites.
+
+    Expired cookies are discarded. Where the export contains two cookies with the
+    same name, prefer www.tiktok.com's more specific cookie (e.g. msToken).
+    """
+    try:
+        exported=json.loads(text)
+    except (ValueError,TypeError):
+        return {}
+    if isinstance(exported,dict):exported=exported.get('cookies')
+    if not isinstance(exported,list):return {}
+    pairs={};priority={};now=time.time()
+    for item in exported:
+        if not isinstance(item,dict):continue
+        name=item.get('name');value=item.get('value')
+        if not isinstance(name,str) or not isinstance(value,str) or not value:continue
+        if not re.fullmatch(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+",name):continue
+        if any(c in value for c in ('\r','\n','\x00',';')):continue
+        domain=str(item.get('domain') or '').lower().lstrip('.')
+        if domain and domain not in ('tiktok.com','www.tiktok.com'):continue
+        # These headers serve several TikTok API paths; do not flatten path-specific cookies.
+        if str(item.get('path') or '/')!='/':continue
+        expiry=item.get('expirationDate',item.get('expires'))
+        try:expired=not item.get('session') and expiry is not None and 0<float(expiry)<=now
+        except (TypeError,ValueError):expired=False
+        if expired:continue
+        rank=(int(domain=='www.tiktok.com'),int(bool(item.get('hostOnly'))))
+        if name not in pairs or rank>=priority[name]:
+            pairs[name]=value;priority[name]=rank
+    return pairs
+
+
 def parse_token(raw):
     """Accept whatever the user can realistically copy, return (sessionid, extra_cookies).
 
@@ -103,6 +136,7 @@ def parse_token(raw):
       * `sessionid=1a2b3c...`
       * full Cookie header         `sessionid=x; sid_tt=x; ttwid=y; tt-target-idc=useast1a`
       * Netscape cookies.txt line  `.tiktok.com\tTRUE\t/\tTRUE\t0\tsessionid\tx`
+      * JSON browser export       `[{"name":"sessionid","value":"...",...}]`
       * several of the above separated by newlines / commas / semicolons
     Unknown cookie names are preserved (e.g. ttwid, msToken) and sent as-is.
     """
@@ -110,9 +144,10 @@ def parse_token(raw):
     if not text:
         return '', {}
     text = text.replace('\r', '\n')
-    pairs = {}
+    json_input = text.startswith(('[', '{'))
+    pairs = _json_cookie_pairs(text) if json_input else {}
     sessionid = ''
-    for line in text.split('\n'):
+    for line in (() if json_input else text.split('\n')):
         line = line.strip()
         if not line or line.startswith('#'):
             continue

@@ -18,6 +18,12 @@ print('PASS  no recorder / no video download API')
 PY
 
 python3 test_concurrency.py "$ROOT"
+python3 test_channel_switch.py "$ROOT"
+if command -v node >/dev/null 2>&1; then
+  node test_dashboard.js "$ROOT"
+else
+  echo "SKIP dashboard JavaScript regressions (Node.js not installed)"
+fi
 python3 test_regressions.py "$ROOT"
 python3 test_relay.py "$ROOT"
 python3 test_flv_bridge.py "$ROOT"

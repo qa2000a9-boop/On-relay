@@ -50,7 +50,7 @@ a{color:#79dcc5}
   <p class="row"><button class="secondary" id="reload" type="button">تحديث</button><small id="updated"></small></p>
   <div id="tasks" class="cards"></div>
   <details><summary>توكن تيك توك (للبثوث المقيدة عمريًا)</summary>
-    <label>الصق كامل سطر Cookie</label>
+    <label>الصق كامل سطر Cookie أو JSON المُصدَّر من إضافة الكوكيز</label>
     <textarea id="tokinput" rows="2" dir="ltr" placeholder="sessionid=...; sid_tt=..."></textarea>
     <div class="row" style="margin-top:8px">
       <button id="tokvalidate" class="secondary" type="button">فحص التوكن</button>
@@ -66,10 +66,12 @@ a{color:#79dcc5}
 <section class="panel" id="youtube-panel" hidden>
   <h2>YouTube</h2>
   <div class="row">
-    <button id="ytcheck" class="secondary">فحص OAuth والقناة</button>
-    <button id="ytstart">تفعيل البث التلقائي</button>
-    <button id="ytstop" class="danger">إيقاف وإنهاء البث الجاري</button>
+    <button id="ytcheck" class="secondary" type="button">فحص OAuth والقناة</button>
+    <button id="ytadopt" class="secondary" type="button" hidden>اعتماد القناة الجديدة فقط</button>
+    <button id="ytstart" type="button">تفعيل البث التلقائي</button>
+    <button id="ytstop" class="danger" type="button">إيقاف وإنهاء البث الجاري</button>
   </div>
+  <p id="ytchannelnotice" role="status" aria-live="polite" hidden></p>
   <div class="kv" style="margin:14px 0">
     <b>الاتصال</b><span id="ytconn">—</span>
     <b>حالة البث</b><span id="ytstate">—</span>
@@ -118,12 +120,14 @@ a{color:#79dcc5}
 </main>
 <script>
 const $=id=>document.getElementById(id),esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-let settingsLoaded=false,channelId='',lastY=null,polling=false,pollingSince=0;
+// An OAuth check is the operator's candidate, not the old journal's active channel.
+// Periodic refresh must NEVER overwrite it with y.channel from the previous channel.
+let settingsLoaded=false,checkedChannel=null,lastY=null,polling=false,pollingSince=0,youtubeBusy=false;
 let authHeader='';try{authHeader=sessionStorage.getItem('on-basic-auth')||''}catch{}
 function error(text){$('error').textContent=text;$('error').hidden=!text}
 function showAuth(ok){
   $('login-panel').hidden=ok;$('accounts-panel').hidden=!ok;$('youtube-panel').hidden=!ok;$('system-panel').hidden=!ok;$('logout').hidden=!ok;
-  if(!ok){authHeader='';try{sessionStorage.removeItem('on-basic-auth')}catch{};$('admin-password').focus()}
+  if(!ok){authHeader='';checkedChannel=null;lastY=null;settingsLoaded=false;renderCheckedChannel();try{sessionStorage.removeItem('on-basic-auth')}catch{};$('admin-password').focus()}
 }
 function basicHeader(password){
   const bytes=new TextEncoder().encode('admin:'+password);let raw='';for(const b of bytes)raw+=String.fromCharCode(b);return 'Basic '+btoa(raw)
@@ -136,6 +140,31 @@ async function api(url,method='GET',body){
   if(!r.ok)throw Error(typeof j?.detail==='string'?j.detail:'تعذر تنفيذ الطلب');return j;
 }
 function fillSettings(s){$('privacy').value=s.privacy||'public';$('titletemplate').value=s.title||'';$('desctemplate').value=s.description||'';settingsLoaded=true}
+function channelSwitchPending(){return !!(checkedChannel?.previous&&checkedChannel.previous.id!==checkedChannel.id)}
+function renderCheckedChannel(){
+  const pending=channelSwitchPending(),notice=$('ytchannelnotice');
+  $('ytadopt').hidden=!pending;notice.hidden=!checkedChannel;
+  notice.textContent=!checkedChannel?'':pending
+    ? 'القناة الجديدة بعد الفحص: «'+checkedChannel.title+'» ('+checkedChannel.id+') بدل «'+checkedChannel.previous.title+'». لم تُعتمد بعد؛ يمكنك اعتمادها فقط دون تشغيل بث. أحداث القناة السابقة تُؤرشف محليًا ولا تُعدَّل على يوتيوب.'
+    : 'القناة المؤكدة بالفحص: «'+checkedChannel.title+'» ('+checkedChannel.id+').';
+}
+function updateYouTubeControls(){
+  const y=lastY||{};
+  $('ytcheck').disabled=youtubeBusy;$('ytadopt').disabled=youtubeBusy;
+  $('ytstart').disabled=youtubeBusy||!!y.automatic;
+  $('ytstop').disabled=youtubeBusy||(!y.automatic&&!(y.events||[]).length);
+}
+async function checkYouTubeChannel(){
+  const j=await api('/api/youtube/check','POST');
+  if(!j.channel?.id)throw Error('لم يُرجع الفحص قناة مفوضة');
+  checkedChannel=j.channel;renderCheckedChannel();return checkedChannel;
+}
+function channelConfirmation(channel,start){
+  const previous=channel.previous&&channel.previous.id!==channel.id?channel.previous:null;
+  let text=previous?'تبديل القناة من «'+previous.title+'» إلى «'+channel.title+'» ('+channel.id+')؟\nستتوقف مرسلات القناة السابقة وتُؤرشف أحداثها محليًا فقط؛ لن تُحذف أو تُعدَّل على يوتيوب.\n'
+    :'القناة: «'+channel.title+'» ('+channel.id+').\n';
+  return text+(start?'تفعيل Relay التلقائي وإنشاء بث عند رصد LIVE على هذه القناة؟':'اعتماد القناة فقط، مع إبقاء الأتمتة معطلة عند التبديل؟');
+}
 function stateLabel(st){
   const m={OFFLINE:'Offline',CHECKING:'فحص',LIVE_DETECTED:'اكتشاف LIVE',STARTING:'بدء',LIVE:'LIVE',STALLED:'توقّف المصدر',RECONNECTING:'إعادة اتصال',STOPPING:'إيقاف',ERROR:'خطأ',BACKOFF:'انتظار'};
   return m[st]||st||'—';
@@ -212,10 +241,9 @@ async function refresh(){
 
     const cur=y.send_mode_setting||y.send_mode||'auto';
     const sel=$('sendmode'); if(document.activeElement!==sel) sel.value=['auto','fixed720','fixed1080','copy'].includes(cur)?cur:'auto';
-    $('ytstart').disabled=!!y.automatic; $('ytstop').disabled=!y.automatic&&!evs.length;
+    updateYouTubeControls();renderCheckedChannel();
     $('savesettings').disabled=!!y.automatic||!!evs.length;
     if(!settingsLoaded&&y.settings)fillSettings(y.settings);
-    channelId=y.channel?.id||channelId;
 
     $('logs').innerHTML=(s0.logs||[]).slice().reverse().map(l=>`<div>${esc(l.time||'')} · @${esc(l.user||'')} · ${esc(l.message||'')}</div>`).join('')||'<p>لا أحداث بعد.</p>';
     renderTiktok(s0.tiktok);
@@ -238,9 +266,36 @@ $('toksave').onclick=async()=>{const raw=$('tokinput').value.trim();if(!raw){tok
 $('tokcheck').onclick=async()=>{const u=$('tokuser').value.trim();if(!u){tokShow('اكتب اسم الحساب');return}
   try{$('tokcheck').disabled=true;const r=await api('/api/tiktok/token/check/'+encodeURIComponent(u),'POST');tokShow(esc(r.message||r.result||''))}catch(e){tokShow(esc(e.message))}finally{$('tokcheck').disabled=false}};
 $('sendmodeset').onclick=async()=>{try{$('sendmodeset').disabled=true;await api('/api/youtube/settings','POST',{send_mode:$('sendmode').value});await refresh()}catch(e){error(e.message)}finally{$('sendmodeset').disabled=false}};
-$('ytcheck').onclick=async()=>{try{$('ytcheck').disabled=true;const j=await api('/api/youtube/check','POST');channelId=j.channel.id;await refresh();alert('القناة: '+j.channel.title)}catch(e){error(e.message)}finally{$('ytcheck').disabled=false}};
-$('ytstart').onclick=async()=>{try{if(!channelId)throw Error('افحص OAuth أولًا');if(!confirm('تفعيل Relay التلقائي إلى يوتيوب؟'))return;await api('/api/youtube/start','POST',{channel_id:channelId});await refresh()}catch(e){error(e.message)}};
-$('ytstop').onclick=async()=>{if(!confirm('إيقاف الأتمتة وإنهاء البث الجاري؟'))return;try{await api('/api/youtube/stop','POST');await refresh()}catch(e){error(e.message)}};
+$('ytcheck').onclick=async()=>{
+  if(youtubeBusy)return;youtubeBusy=true;updateYouTubeControls();
+  try{const channel=await checkYouTubeChannel();await refresh();alert('القناة المفوضة: '+channel.title+(channelSwitchPending()?' — بانتظار تأكيد اعتمادها':''))}
+  catch(e){error(e.message)}finally{youtubeBusy=false;updateYouTubeControls()}
+};
+$('ytadopt').onclick=async()=>{
+  if(youtubeBusy)return;youtubeBusy=true;updateYouTubeControls();
+  try{
+    const channel=await checkYouTubeChannel();
+    if(!confirm(channelConfirmation(channel,false)))return;
+    const j=await api('/api/youtube/channel','POST',{channel_id:channel.id});
+    checkedChannel=j.channel;renderCheckedChannel();await refresh();
+    alert('تم اعتماد القناة «'+j.channel.title+'». اعتماد القناة وحده لا يبدأ أي بث.');
+  }catch(e){error(e.message)}finally{youtubeBusy=false;updateYouTubeControls()}
+};
+$('ytstart').onclick=async()=>{
+  if(youtubeBusy)return;youtubeBusy=true;updateYouTubeControls();
+  try{
+    // Recheck even after a previous check: OAuth Secrets may have changed in another tab.
+    const channel=await checkYouTubeChannel();
+    if(!confirm(channelConfirmation(channel,true)))return;
+    await api('/api/youtube/start','POST',{channel_id:channel.id});
+    checkedChannel={id:channel.id,title:channel.title};renderCheckedChannel();await refresh();
+  }catch(e){error(e.message)}finally{youtubeBusy=false;updateYouTubeControls()}
+};
+$('ytstop').onclick=async()=>{
+  if(youtubeBusy||!confirm('إيقاف الأتمتة وإنهاء البث الجاري؟'))return;
+  youtubeBusy=true;updateYouTubeControls();
+  try{await api('/api/youtube/stop','POST');await refresh()}catch(e){error(e.message)}finally{youtubeBusy=false;updateYouTubeControls()}
+};
 $('settingsform').onsubmit=async e=>{e.preventDefault();try{await api('/api/youtube/settings','POST',{name:'',privacy:$('privacy').value,title:$('titletemplate').value,description:$('desctemplate').value});settingsLoaded=false;await refresh()}catch(e){error(e.message)}};
 $('add').onsubmit=async e=>{e.preventDefault();try{await api('/api/accounts','POST',{username:$('username').value,token:$('token').value});$('username').value='';$('token').value='';await refresh()}catch(e){error(e.message)}};
 document.addEventListener('click',async e=>{const b=e.target.closest('button');if(!b)return;try{
