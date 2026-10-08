@@ -5,7 +5,7 @@ Fail closed on ambiguous remote creates."""
 import os, re, subprocess, threading, time, uuid
 from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlunparse, quote
 from curl_cffi import requests
 from relay import RelayStartError, Sender, SourceStalled, source_http_headers
 from stream_monitor import log_event
@@ -31,6 +31,7 @@ class ManagedYouTube:
         self.manager_thread=None;self.manager_stop=threading.Event()
         self.senders={}      # session_key -> {'thread','stop','sender'}
         self.destinations={} # username -> rtmps url (in-memory only, never persisted)
+        self._ingest_routes={};self._ingest_preferred={}
         self.scan=max(8,int(os.getenv('YOUTUBE_SCAN_SECONDS') or os.getenv('CHECK_INTERVAL','20')))
         self.end_grace=max(15,int(os.getenv('YOUTUBE_END_GRACE','40')))
         self._unstable={}
@@ -348,7 +349,7 @@ class ManagedYouTube:
             dd.update(channel=dict(new),enabled=False,events={},streams={})
         # One atomic journal replacement; no YouTube event update/delete/transition call.
         self.journal.change(change)
-        self.destinations.clear();self._blocked403.clear();self.retry.clear()
+        self.destinations.clear();self._ingest_routes.clear();self._ingest_preferred.clear();self._blocked403.clear();self.retry.clear()
         self.clear_pacing(None,'تبديل القناة المفوضة')
         self.last_logged=None
         self.set_status('القناة الجديدة معتمدة؛ الأتمتة معطلة حتى تفعيلها')
@@ -418,6 +419,7 @@ class ManagedYouTube:
                 # يظن المشاهد أن البث ميت بينما الجلسة تعمل (ما حدث في تجمّد @viggoo313).
                 # صمت المصدر لحظة آخر قفل: يشرح في اللوحة سبب 187 (جوع تغذية لا رفض مستقبِل).
                 'source_age_seconds':s.get('source_age'),'source_gap':s.get('source_gap'),
+                'rtmp_phase':s.get('rtmp_phase',''),
                 # آخر سطور stderr من FFmpeg بعد إخفاء الرابط والمفتاح: «لماذا أُغلقت الجلسة» لا يُترك تخمينًا
                 'ffmpeg_errors':list(s.get('ffmpeg_errors') or []),
                 'ffmpeg_diagnostics':list(s.get('ffmpeg_diagnostics') or []),
@@ -501,6 +503,32 @@ class ManagedYouTube:
         markers=[self.marker()+'-STREAM-'+user]
         if legacy:markers.append(self.marker()+'-STREAM') # stream migrated from V6/V7
         return markers
+    @staticmethod
+    def secure_ingest_url(address,key):
+        p=urlparse(str(address or ''))
+        if (p.scheme!='rtmps' or not p.hostname or not p.hostname.endswith('.youtube.com')
+                or p.username or p.password or not key):
+            raise RuntimeError('لم يُرجع يوتيوب عنوان إرسال آمنًا صالحًا')
+        # Official backup addresses carry ?backup=1. The key belongs in the PATH,
+        # not after the query string, and neither endpoint nor key is persisted.
+        return urlunparse((p.scheme,p.netloc,p.path.rstrip('/')+'/'+quote(str(key),safe=''),'',p.query,''))
+
+    def switch_ingest_route(self,user):
+        routes=self._ingest_routes.get(user) or {}
+        d=self.journal.read()
+        if (routes.get('channel_id')!=(d.get('channel') or {}).get('id') or
+                routes.get('stream_id')!=(d.get('streams',{}).get(user) or {}).get('id')):
+            return False  # Do not reuse a route across a channel/stream ownership change.
+        choices=routes.get('urls') or []
+        if len(choices)<2:return False
+        current=self.destinations.get(user)
+        alt=next((u for u in choices if u!=current),None)
+        if not alt:return False
+        self._ingest_preferred[user]=choices.index(alt)
+        self.destinations[user]=alt
+        self.log(user,'[RECOVERY] تجربة مستقبل RTMPS البديل من يوتيوب بنفس المصدر والحدث؛ بلا إنشاء مفتاح جديد')
+        return True
+
     def ensure_stream(self,user):
         d=self.journal.read();st=d['streams'].get(user) or {}
         markers=self.stream_markers(user,bool(st.get('legacy')))
@@ -538,10 +566,16 @@ class ManagedYouTube:
         if not secure:
             # YouTube's secure endpoint; streamName remains in memory only.
             secure='rtmps://a.rtmps.youtube.com:443/live2'
-        p=urlparse(secure)
-        if p.scheme!='rtmps' or not p.hostname or not p.hostname.endswith('.youtube.com') or not key:
-            raise RuntimeError('لم يُرجع يوتيوب عنوان إرسال آمنًا صالحًا')
-        self.destinations[user]=secure.rstrip('/')+'/'+key
+        primary=self.secure_ingest_url(secure,key)
+        backup_address=ingest.get('rtmpsBackupIngestionAddress')
+        if not backup_address:
+            backup_address='rtmps://b.rtmps.youtube.com:443/live2?backup=1'
+        backup=self.secure_ingest_url(backup_address,key)
+        choices=list(dict.fromkeys((primary,backup)))
+        self._ingest_routes[user]={'urls':choices,'stream_id':sid,
+            'channel_id':(dnow.get('channel') or {}).get('id')}
+        index=min(int(self._ingest_preferred.get(user,0)),len(choices)-1)
+        self.destinations[user]=choices[index]
         return stream
 
     # ---------- events ----------
@@ -1069,6 +1103,7 @@ class ManagedYouTube:
         n = self.hammer.get(user, 0) + 1
         self.hammer[user] = n
         if output_side and n == 1:
+            sender.trace_rtmp=True  # Redacted handshake evidence on the next startup.
             # First confirmed output-side failure: re-read the API-owned ingest/key before
             # changing codecs. This is cheap, safe, and rules out stale in-memory routing.
             self.destinations.pop(user, None)
@@ -1077,7 +1112,10 @@ class ManagedYouTube:
                 self.log(user, '[WATCHDOG] فشل خرج RTMPS؛ أُعيدت قراءة عنوان الاستقبال ومفتاحه من YouTube API')
             except Exception as e:
                 self.log(user, '[WATCHDOG] تعذر تحديث عنوان الاستقبال بعد فشل الخرج: '+self.safe_error(e)[:100])
-        if output_side and n == 2:
+        if output_side and n == 2 and self.switch_ingest_route(user):
+            self.retry[user]=self.retry_min
+            return
+        if output_side and (n == 2 or (n == 3 and self._ingest_preferred.get(user))):
             try:snap=sender.snapshot() or {}
             except Exception:snap={}
             mode=str(snap.get('send_mode') or sender.send_mode() or '')

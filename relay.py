@@ -73,6 +73,8 @@ def _error_interesting(text):
 def classify_ffmpeg_error(text):
     """أول وصف ينطبق على سطر من stderr، أو None. تصنيف نصي خالص بلا أي روابط."""
     low = (text or '').lower()
+    if 'netstream.publish.start' in low or 'fcpublish stream...' in low:
+        return None  # Successful/debug publish status is not a rejection.
     for needle, label in FFMPEG_ERROR_LABELS:
         if needle.lower() in low:
             return label
@@ -87,14 +89,21 @@ def ffmpeg_output_failure(text):
     never refreshes the YouTube destination or normalizes the feed.
     """
     low=(text or '').lower()
-    return any(x in low for x in (
+    if 'netstream.publish.start' in low or 'fcpublish stream...' in low:
+        return False
+    return (any(x in low for x in (
         'error opening output', 'error writing', 'broken pipe', 'netstream.publish',
-        'publish stream', 'server error, publish', '[out#'))
+        'server error, publish')) or
+        (('[out#' in low or 'publish stream' in low) and
+         any(x in low for x in ('error', 'failed', 'rejected', 'denied', 'unable', 'broken pipe'))))
 
 
 def redact_stderr(text):
     """يُبقي سبب الخطأ ويخفي كل ما لا يجوز قراءته في سجل عام: الروابط والمفاتيح والرموز."""
     t = re.sub(r'\b(?:rtmps?|rtsp|srt|https?)://\S+', '«رابط-مخفي»', text or '')
+    # FFmpeg debug prints the RTMP playpath WITHOUT its URL scheme.
+    t = re.sub(r"(?i)((?:publish|play) command for\s+)'[^']*'", r"\1'«مفتاح-مخفي»'", t)
+    t = re.sub(r'(?i)(\b(?:fname|playpath)\s*=\s*)[^,\s]+', r'\1«مفتاح-مخفي»', t)
     t = re.sub(r'(?i)([?&=]|^|\s)((?:key|token|auth|sessionid|sign)\s*=\s*)[^\s&]+', r'\1\2«مخفي»', t)
     return t.strip()[:240]
 
@@ -128,6 +137,7 @@ class Sender:
         self.last_diagnostics=[] # آخر الأوصاف العربية المصنَّفة، تُعرض في اللوحة كما في السجل
         self.last_source_gap=0.0    # صمت المصدر لحظة التفكيك: يفصل جوع المصدر عن رفض الوجهة
         self.last_failure_side=''   # 'source' or 'output'; stderr/backpressure outranks an aged meter
+        self.trace_rtmp=False         # One failed startup enables redacted handshake diagnostics.
         self.active_mode=''         # exact FFmpeg mode, safe to expose in operational logs/state
         # Timestamps of source resolution changes seen by this sender (anti-flap window).
         self.flap=deque()
@@ -543,7 +553,7 @@ class Sender:
         else:
             output=['-flvflags','no_duration_filesize','-f','flv']
         ta=self.input_args(candidate)
-        return [self.ffmpeg,'-hide_banner','-loglevel',os.getenv('YOUTUBE_FFMPEG_LOGLEVEL','error'),
+        return [self.ffmpeg,'-hide_banner','-loglevel',('debug' if network and self.trace_rtmp else os.getenv('YOUTUBE_FFMPEG_LOGLEVEL','error')),
             '-nostats','-progress','pipe:1',
             *ta['input'],'-map','0:v:0','-map','0:a:0?',
             # TikTok streams HE-AAC (SBR) at 64 kbit/s — measured on the live source. Copied
@@ -946,6 +956,13 @@ class Sender:
                 try:
                     for line in iter(p.stderr.readline, b''):
                         text = line.decode('utf-8', 'replace')
+                        low = text.lower()
+                        if 'handshak' in low:
+                            self.set(rtmp_phase='handshake')
+                        elif 'fcpublish stream' in low or 'sending publish command' in low:
+                            self.set(rtmp_phase='publish')
+                        elif 'netstream.publish.start' in low or 'publishing stream at bitrates' in low:
+                            self.set(rtmp_phase='accepted')
                         if ffmpeg_output_failure(text):
                             sess['output_failure'] = True
                             self.last_failure_side = 'output'
@@ -1146,6 +1163,11 @@ class Sender:
             if self.last_failure_side=='output' and not sess.get('connection_event'):
                 log_event(user,'CONNECTION_ERROR',{'scope':'youtube_rtmp','reason':_why[:300],
                     'ffmpeg_exit_code':p.poll()});sess['connection_event']=True
+            if destination.startswith(('rtmp://','rtmps://')) and progress['seconds'] <= 0:
+                self.log(user, '[RTMP] لم يصل أول إطار؛ مرحلة=%s؛ دخل=%d بايت؛ pipe_busy=%s' %
+                         (self.data.get('rtmp_phase') or 'opening', self.data.get('source_bytes',0), bool(sess.get('writing'))))
+                for line in self.last_errors[-8:]:
+                    self.log(user, '[RTMP] ' + redact_stderr(line))
             self._teardown(user, p, response, sess, stop, _why)
             if error_reader:
                 error_reader.join(timeout=1)
