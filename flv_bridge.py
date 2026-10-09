@@ -9,9 +9,11 @@ A replacement AVCDecoderConfigurationRecord (SPS/PPS) or
 HEVCDecoderConfigurationRecord (VPS/SPS/PPS) is deliberately emitted in the
 same stream before the following coded frame. FFmpeg's FLV demuxer transports a
 replacement as ``AV_PKT_DATA_NEW_EXTRADATA`` and its FLV muxer writes another
-sequence header, so restarting FFmpeg/RTMPS would be both unnecessary and
-viewer-visible. The complete newest record is authoritative; combining old and
-new parameter sets can leave conflicting parameter-set IDs and is not done.
+sequence header, so an isolated same-codec update stays in the current publisher.
+The Sender separately counts real resolution changes; repeated changes can trigger
+one per-broadcaster switch to a fixed canvas, reusing the same YouTube event. The
+complete newest record is authoritative; combining old and new parameter sets can
+leave conflicting parameter-set IDs and is not done.
 
 ``reconnect()`` splices a refreshed TikTok HTTP-FLV into the existing FFmpeg
 stdin: it removes the second file header and startup metadata, suppresses only

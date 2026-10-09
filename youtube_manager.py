@@ -43,6 +43,7 @@ class ManagedYouTube:
         self._quality_fallback={}
         self._sender_sticky={}
         self._sender_gop={}
+        self._sender_pending={}
         # Reuse one YouTube broadcast when TikTok moves the streamer to a new session. The stream
         # key is persistent (isReusable) and the broadcast is created with enableAutoStop=false,
         # so the broadcast stays resumable and the watch URL does not change. YOUTUBE_REUSE_IDLE
@@ -415,6 +416,8 @@ class ManagedYouTube:
                 'closing':bool(ev.get('closing')),'broadcast_id':ev.get('broadcast_id',''),'note':ev.get('note',''),
                 'adult_only':bool(ev.get('adult_only')),
                 'status':s.get('status',''),'source':s.get('source',''),'output_seconds':s.get('output_seconds',0),
+                'send_mode':s.get('send_mode') or ev.get('sender_mode',''),
+                'pending_send_mode':s.get('pending_send_mode') or ev.get('sender_pending_mode',''),
                 # عمر آخر بايت من المصدر + حدّ الحارس: اللوحة تُظهر «المصدر صامت 12 ث» بدل أن
                 # يظن المشاهد أن البث ميت بينما الجلسة تعمل (ما حدث في تجمّد @viggoo313).
                 # صمت المصدر لحظة آخر قفل: يشرح في اللوحة سبب 187 (جوع تغذية لا رفض مستقبِل).
@@ -654,6 +657,8 @@ class ManagedYouTube:
             self.event_update(key,bound=True,phase='bound')
         return remote
     def archive_event(self,key,outcome):
+        owned=self.journal.read()['events'].get(key) or {}
+        user=owned.get('username')
         def change(d):
             ev=d['events'].pop(key,None)
             if ev is None:return
@@ -664,6 +669,11 @@ class ManagedYouTube:
             del d['history'][:-40]
         self.journal.change(change)
         self.stop_sender(key)
+        if user:
+            self._sender_sticky.pop(user,None)
+            self._sender_gop.pop(user,None)
+            self._sender_pending.pop(user,None)
+            hub.release_light(user)
     def finish_event(self,key):
         ev=self.journal.read()['events'].get(key)
         if not ev:return True
@@ -732,6 +742,39 @@ class ManagedYouTube:
         if dropped:
             self.log(user or 'system', '[WATCHDOG] أُلغي تأجيل إعادة الاتصال (%d حدث) — %s' % (dropped, why))
         return dropped
+
+    def _event_key_for_user(self,user):
+        for key,ev in self.journal.read()['events'].items():
+            if ev.get('username')==user and not ev.get('closing'):
+                return key
+        return None
+
+    def _remember_sender_mode(self,user,mode,width=0,height=0):
+        """Persist a per-event adaptive mode/canvas across FFmpeg and Space recovery."""
+        user=str(user or '')
+        if not user:return
+        mode=str(mode or 'matchgop')
+        self._sender_sticky[user]=mode
+        self._sender_pending.pop(user,None)
+        try:width,height=int(width or 0),int(height or 0)
+        except (TypeError,ValueError):width=height=0
+        if width>=32 and height>=32:
+            self._sender_gop[user]=(width,height)
+        key=self._event_key_for_user(user)
+        if key:
+            fields={'sender_mode':mode,'sender_pending_mode':'','sender_pending_reason':''}
+            if width>=32 and height>=32:
+                fields.update(sender_canvas_width=width,sender_canvas_height=height)
+            self.event_update(key,**fields)
+
+    def _remember_pending_sender_mode(self,user,mode,reason):
+        """Persist a requested format fallback while all bounded encode slots are busy."""
+        user=str(user or '')
+        if not user:return
+        mode=str(mode or 'matchgop');reason=str(reason or '')[:180]
+        self._sender_pending[user]=(mode,reason)
+        key=self._event_key_for_user(user)
+        if key:self.event_update(key,sender_pending_mode=mode,sender_pending_reason=reason)
 
     def start_sender(self,key):
         # عقاب الوتيرة يجب أن يصمد أمام نقرات tick(): أي أن إعادة الاتصال المؤجّلة بسبب رفض
@@ -807,19 +850,50 @@ class ManagedYouTube:
         # والمرسل نفسه يحفظ مرشّحه الحالي في Sender.current_candidate — لا حاجة للقيد.
         stop=threading.Event();sender=Sender(self.ffmpeg,self.log,self.headers_for)
         u=ev['username']
+        sender.on_sticky=self._remember_sender_mode
+        sender.on_sticky_pending=self._remember_pending_sender_mode
         forced=self.forced_mode(u)
-        if forced:
-            if not hub.light_available(except_user=u):
+        saved_mode=str(ev.get('sender_mode') or self._sender_sticky.get(u) or '')
+        pending=self._sender_pending.get(u)
+        pending_mode=str(ev.get('sender_pending_mode') or (pending[0] if pending else '') or '')
+        pending_reason=str(ev.get('sender_pending_reason') or (pending[1] if pending else '') or '')
+        selected_mode=self.send_mode_setting() or os.getenv('YOUTUBE_SEND_MODE','auto').strip().lower()
+        explicit_mode=selected_mode if selected_mode in ('matchgop','fixed720','fixed1080') else ''
+        requested_mode=forced or saved_mode or explicit_mode
+        use_pending=False
+        if requested_mode:
+            if not hub.reserve_light(u):
                 self.event_note(key,'ينتظر خانة ترميز موثوقة؛ لن نرجع إلى COPY غير المستقر لهذا الحساب')
-                self.log(u,'[RELAY] @%s waiting: forced %s needs a free YOUTUBE_LIGHT_MAX slot'%(u,forced))
+                self.log(u,'[RELAY] @%s waiting: %s needs a free YOUTUBE_LIGHT_MAX slot'%(u,requested_mode))
                 return
+        elif pending_mode:
+            if hub.reserve_light(u):
+                requested_mode=pending_mode
+                use_pending=True
+            else:
+                sender.pending_sticky=(pending_mode,pending_reason)
+        if forced:
+            saved_mode=forced
             self._sender_sticky[u]=forced
-        if self._sender_sticky.get(u):
-            sender.sticky_mode=self._sender_sticky[u]
+            if pending_mode:
+                self._sender_pending.pop(u,None)
+                self.event_update(key,sender_pending_mode='',sender_pending_reason='')
+        elif use_pending:
+            saved_mode=pending_mode
+            self._sender_pending.pop(u,None)
+            self._remember_sender_mode(u,pending_mode,ev.get('sender_canvas_width',0),ev.get('sender_canvas_height',0))
+        elif (explicit_mode or saved_mode) and pending_mode:
+            self._sender_pending.pop(u,None)
+            self.event_update(key,sender_pending_mode='',sender_pending_reason='')
+        if saved_mode:
+            self._sender_sticky[u]=saved_mode
+            sender.sticky_mode=saved_mode
             sender.sticky_since=time.monotonic()
             sender._no_copy_recovery=True
-            gw,gh=self._sender_gop.get(u,(0,0))
+            gw,gh=self._sender_gop.get(u,(ev.get('sender_canvas_width',0),ev.get('sender_canvas_height',0)))
             sender._gop_w,sender._gop_h=int(gw or 0),int(gh or 0)
+        elif pending_mode and not use_pending and not explicit_mode:
+            sender.pending_sticky=(pending_mode,pending_reason)
         sender.set_probe(self.codec_probe)
         # حين تبدأ الحافة بقبولنا فعلًا يُمسح العقاب وأثره — لا يُتركان حتى أول انقطاع لاحق
         sender.on_stable=lambda u=ev['username']: self.mark_stream_stable(u)
@@ -1758,6 +1832,7 @@ class ManagedYouTube:
                 self._quality_fallback.pop(user,None)
                 self._sender_sticky.pop(user,None)
                 self._sender_gop.pop(user,None)
+                self._sender_pending.pop(user,None)
                 self._live_confirm.pop(user,None)
                 self.finish_event(key)
                 self.log(user,'[CLEANUP] @%s complete'%user)

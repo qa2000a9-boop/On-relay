@@ -30,6 +30,7 @@ python3 test_source_reconnect.py "$ROOT"
 python3 test_ingest_routes.py "$ROOT"
 python3 test_transition_ingest.py "$ROOT"
 python3 test_flv_bridge.py "$ROOT"
+python3 test_adaptive_format.py "$ROOT"
 python3 test_completion.py "$ROOT"
 # Optional heavy tests when ffmpeg exists
 if command -v ffmpeg >/dev/null 2>&1; then

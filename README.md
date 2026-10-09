@@ -8,7 +8,7 @@ pinned: false
 app_port: 7860
 ---
 
-# Reoo88/On — relay-v2.25-transition-ingest
+# Reoo88/On — relay-v2.26-adaptive-format
 
 ## منع تعليق بدء البث في v2.25
 

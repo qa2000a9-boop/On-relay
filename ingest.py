@@ -6,7 +6,7 @@ import os, threading, time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-APP_VERSION = 'relay-v2.25-transition-ingest'
+APP_VERSION = 'relay-v2.26-adaptive-format'
 
 
 def env_rtmp_destination():
@@ -90,6 +90,9 @@ class RelayHub:
         self.lock = threading.RLock()
         self.slots = {}
         self.restarts = {}
+        # Atomic per-broadcaster reservations prevent simultaneous format fallbacks from
+        # exceeding YOUTUBE_LIGHT_MAX while their existing FFmpeg children are still exiting.
+        self.light_reservations = set()
 
     @staticmethod
     def _ffmpeg_alive(cur):
@@ -132,10 +135,12 @@ class RelayHub:
         with self.lock:
             cur = self.slots.get(user)
             if not cur:
+                self.light_reservations.discard(user)
                 return
             if owner and cur.get('owner') != owner:
                 return
             self.slots.pop(user, None)
+            self.light_reservations.discard(user)
 
     def busy(self, user):
         with self.lock:
@@ -156,30 +161,46 @@ class RelayHub:
         with self.lock:
             return sum(1 for v in self.slots.values() if self._ffmpeg_alive(v))
 
-    def light_count(self, except_user=None):
-        """Publishers currently in matchgop/fixed720/fixed1080 (CPU encode)."""
-        n = 0
-        with self.lock:
-            for u, v in self.slots.items():
-                if except_user and u == except_user:
-                    continue
-                if not self._ffmpeg_alive(v):
-                    continue
-                snd = v.get('sender')
-                mode = ''
-                try:
-                    mode = str(getattr(snd, 'sticky_mode', None) or '')
-                    if not mode and snd:
-                        snap = snd.snapshot() or {}
-                        mode = str(snap.get('send_mode') or '')
-                except Exception:
-                    mode = ''
-                if mode in ('matchgop', 'fixed720', 'fixed1080'):
-                    n += 1
+    def _light_count_locked(self, except_user=None):
+        """Count active encoders plus reserved slots, without counting either twice."""
+        active=set();n=0
+        for u,v in self.slots.items():
+            if except_user and u==except_user:continue
+            if u in self.light_reservations:
+                active.add(u);n+=1
+                continue
+            if not self._ffmpeg_alive(v):continue
+            snd=v.get('sender');mode=''
+            try:
+                mode=str(getattr(snd,'sticky_mode',None) or '')
+                if not mode and snd:
+                    snap=snd.snapshot() or {};mode=str(snap.get('send_mode') or '')
+            except Exception:pass
+            if mode in ('matchgop','fixed720','fixed1080'):
+                active.add(u);n+=1
+        n+=sum(1 for u in self.light_reservations if u!=except_user and u not in active)
         return n
+
+    def light_count(self, except_user=None):
+        """Publishers and atomic reservations using matchgop/fixed720/fixed1080."""
+        with self.lock:return self._light_count_locked(except_user)
 
     def light_available(self, except_user=None):
         return self.light_count(except_user) < light_max()
+
+    def reserve_light(self,user):
+        """Atomically claim one per-user encoder slot before changing a live publisher."""
+        user=str(user or '')
+        if not user:return False
+        with self.lock:
+            if user in self.light_reservations:return True
+            limit=light_max()
+            if limit<=0 or self._light_count_locked(except_user=user)>=limit:return False
+            self.light_reservations.add(user)
+            return True
+
+    def release_light(self,user):
+        with self.lock:self.light_reservations.discard(str(user or ''))
 
     def restart_count(self, user):
         with self.lock:

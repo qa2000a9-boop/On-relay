@@ -134,6 +134,9 @@ class Sender:
         self.last_exit_code=None   # آخر رمز خروج FFmpeg (من آخر جلسة)، يقرؤه المشرف
         self.last_errors=[]      # آخر سطور stderr مصنّفة ومُخفًى منها المفتاح: لماذا أقفلت الوجهة؟
         self.on_stable=None      # مستقبِل المدير: أول ≥25 ث مُسلَّمة = العقاب انتهى
+        self.on_sticky=None      # Persist a per-event format fallback before this FFmpeg is restarted.
+        self.on_sticky_pending=None
+        self.pending_sticky=None # (mode, reason) while the bounded encoder slots are occupied.
         self.last_diagnostics=[] # آخر الأوصاف العربية المصنَّفة، تُعرض في اللوحة كما في السجل
         self.last_source_gap=0.0    # صمت المصدر لحظة التفكيك: يفصل جوع المصدر عن رفض الوجهة
         self.last_failure_side=''   # 'source' or 'output'; stderr/backpressure outranks an aged meter
@@ -141,6 +144,7 @@ class Sender:
         self.active_mode=''         # exact FFmpeg mode, safe to expose in operational logs/state
         # Timestamps of source resolution changes seen by this sender (anti-flap window).
         self.flap=deque()
+        self._format_fallback_last_attempt=0.0
         # Once the source proved to flap, stay on a constant canvas for the rest of the
         # event. Without this the flap window expires after 10 quiet minutes and the
         # sender silently drops back to copy mode, restarting the whole failure loop.
@@ -169,9 +173,13 @@ class Sender:
         stamp=d.get('last_source_at')
         if stamp:d['source_age']=round(max(0.0,time.monotonic()-stamp),1)
         try:
-            d['send_mode']=self.sticky_mode or self.mode_override or ''
+            # active_mode is the exact mode used by this sender's current/last FFmpeg,
+            # unlike the UI preference ("auto") or a global default (which can differ per account).
+            d['send_mode']=self.active_mode or self.sticky_mode or self.mode_override or ''
+            d['pending_send_mode']=self.pending_sticky[0] if self.pending_sticky else ''
         except Exception:
             d['send_mode']=''
+            d['pending_send_mode']=''
         return d
     def wait_until(self,condition,stop,poll=1.0,timeout=None):
         """Block while `condition()` holds; returns as soon as it stops or a stop is requested."""
@@ -227,18 +235,6 @@ class Sender:
         if mode=='auto':
             # Proven H.264 and a stable source: forward it untouched.
             return 'copy' if not self.sticky_mode else self.sticky_mode
-        # copy mode only: if the phone keeps flipping resolution, stop flapping the
-        # YouTube session and absorb the changes on a constant canvas instead.
-        if mode=='copy':
-            flap=self.flap
-            now=time.monotonic()
-            while flap and now-flap[0]>600:flap.popleft()
-            if len(flap)>=int(os.getenv('YOUTUBE_FLAP_LIMIT','4')):
-                mode=os.getenv('YOUTUBE_FLAP_FALLBACK_MODE','matchgop').strip().lower()
-                if mode not in ('fixed1080','fixed720','matchgop'):mode='matchgop'
-                self.sticky_mode=mode
-                self.sticky_since=time.monotonic()
-                self._recovering_copy=False
         return mode
     def _may_attempt_copy_recovery(self):
         """LIGHT→COPY only after a stable light run and a verified H.264 source.
@@ -272,17 +268,19 @@ class Sender:
         if self.sticky_mode==mode and self.session:
             return False
         if not self.sticky_mode:
-            try:
-                from ingest import hub
-                if not hub.light_available():
-                    self.log(user, '[HEALTH] skip sticky %s — transcode slots full (%s)'%(mode, reason[:120]))
-                    return False
-            except Exception:
-                pass
+            from ingest import hub
+            if not hub.reserve_light(user):
+                self.log(user, '[HEALTH] skip sticky %s — transcode slots full (%s)'%(mode, reason[:120]))
+                return False
         self.sticky_mode=mode
         self.sticky_since=time.monotonic()
         self._recovering_copy=False
         self._no_copy_recovery=True
+        self.pending_sticky=None
+        cb=getattr(self,'on_sticky',None)
+        if cb:
+            try:cb(user,mode,int(self._gop_w or 0),int(self._gop_h or 0))
+            except Exception as e:self.log(user,'[HEALTH] could not persist sticky mode: '+str(e)[:80])
         self.log(user, '[HEALTH] %s — sticky %s (this publisher only)'%(reason[:160], mode))
         sess=self.session
         if isinstance(sess, dict):
@@ -292,10 +290,69 @@ class Sender:
             try: p.stdin.close()
             except (OSError, ValueError): pass
         return True
-    def note_format_change(self):
-        self.flap.append(time.monotonic())
-        if len(self.flap)>=int(os.getenv('YOUTUBE_FLAP_LIMIT','4')):
-            self.log('system','تغيّرت أبعاد المصدر عدة مرات خلال 10 دقائق؛ التحول تلقائيًا إلى كانفس ثابت (%s) لمنع تكرار الانقطاع'%os.getenv('YOUTUBE_FLAP_FALLBACK_MODE','matchgop'))
+    def _bridge_event(self,user,event,details):
+        """Persist a redacted source event, then let the sender policy react to dimensions."""
+        try:log_event(user,event,details)
+        except Exception:pass
+        if event=='RESOLUTION_CHANGE':
+            self.note_format_change(user,details)
+    def note_format_change(self,user='system',details=None):
+        """A bounded anti-flap policy: copy remains default until real resolution changes recur.
+
+        The old counter was dead code: FLVBridge emitted RESOLUTION_CHANGE but no sender ever
+        called this method. Once the configured threshold is reached, only that broadcaster's
+        copy publisher is restarted into a constant-canvas encoder; the YouTube event is reused.
+        """
+        now=time.monotonic()
+        try:window=max(30.0,float(os.getenv('YOUTUBE_FLAP_WINDOW_SECONDS','600')))
+        except (TypeError,ValueError):window=600.0
+        while self.flap and now-self.flap[0]>window:self.flap.popleft()
+        self.flap.append(now)
+        try:limit=max(1,int(os.getenv('YOUTUBE_FLAP_LIMIT','4')))
+        except (TypeError,ValueError):limit=4
+        if len(self.flap)<limit or self.sticky_mode:
+            return False
+        active=(self.active_mode or self.sticky_mode or self.mode_override or
+                os.getenv('YOUTUBE_SEND_MODE','auto')).strip().lower()
+        if active not in ('auto','copy'):
+            return False
+        # If transcode slots are full, preserve the current live copy stream and retry on a later
+        # genuine resolution transition; do not evict another broadcaster or stop this event.
+        if now-self._format_fallback_last_attempt<5.0:
+            return False
+        self._format_fallback_last_attempt=now
+        mode=os.getenv('YOUTUBE_FLAP_FALLBACK_MODE','matchgop').strip().lower()
+        if mode not in ('fixed1080','fixed720','matchgop'):mode='matchgop'
+        d=details or {}
+        reason=('source resolution changed %d times within %.0fs (last %sx%s→%sx%s)'%(
+            len(self.flap),window,d.get('old_width','?'),d.get('old_height','?'),
+            d.get('new_width','?'),d.get('new_height','?')))
+        if not self.request_sticky(mode,user,reason):
+            if not self.sticky_mode and self.pending_sticky is None:
+                self.pending_sticky=(mode,reason)
+                cb=getattr(self,'on_sticky_pending',None)
+                if cb:
+                    try:cb(user,mode,reason)
+                    except Exception as e:self.log(user,'[HEALTH] could not persist pending format fallback: '+str(e)[:80])
+            return False
+        log_event(user,'FORMAT_FALLBACK',{'mode':mode,'changes_in_window':len(self.flap),
+                                          'window_seconds':int(window),'reason':'repeated_resolution_change'})
+        return True
+    def apply_pending_sticky(self,user):
+        """Take a free encoder slot later without stopping/evicting another broadcaster."""
+        pending=self.pending_sticky
+        if not pending:return False
+        mode,reason=pending
+        from ingest import hub
+        if not hub.reserve_light(user):return False
+        if self.request_sticky(mode,user,reason):
+            log_event(user,'FORMAT_FALLBACK',{'mode':mode,'reason':'resolution_change_pending_slot'})
+            return True
+        if not self.sticky_mode:
+            hub.release_light(user)
+        else:
+            self.pending_sticky=None
+        return False
     @staticmethod
     def copy_is_safe(declared,probed):
         """Allow byte copy only with positive, non-conflicting AVC/HEVC evidence.
@@ -818,6 +875,19 @@ class Sender:
             sess['swap_source'] = False
             sess['swapping'] = False
 
+    def _close_reason(self,sess,p):
+        """Describe intentional stops and output failures truthfully in the persisted audit."""
+        reason=sess.get('stall_reason') or sess.get('error')
+        if reason:return str(reason)[:300]
+        if self.last_failure_side=='output':
+            try:code=p.poll() if p is not None else self.last_exit_code
+            except Exception:code=self.last_exit_code
+            reason='فشل خرج RTMPS (FFmpeg exit code %s)'%(code if code is not None else 'unknown')
+            if self.last_diagnostics:
+                reason+=' — '+str(self.last_diagnostics[-1])[:120]
+            return reason
+        return 'إيقاف عادي'
+
     def _teardown(self, user, p, response, sess, stop, reason):
         """إنهاء مرتب — FFmpeg أولًا ثم الأنبوب ثم المصدر، مع wait محدود ثم kill.
 
@@ -900,11 +970,13 @@ class Sender:
         """
         self.current_candidate = candidate
         self.last_failure_side = ''
+        self.last_errors=[]
+        self.last_diagnostics=[]
         self.lock_gold(candidate)
         hls = (candidate or {}).get('media') == 'hls'
         # Replacement SPS/PPS or VPS/SPS/PPS records are forwarded through this bridge and the
         # same FFmpeg/RTMPS publisher. They are not a reason to select x264 or restart output.
-        bridge = FLVBridge(user=user)
+        bridge = FLVBridge(user=user,event_logger=self._bridge_event)
         response = None
         p = None
         error_reader = None
@@ -1025,6 +1097,8 @@ class Sender:
             progress_limit = max(30.0, float(os.getenv('YOUTUBE_PROGRESS_STALL_SECONDS', '60')))
             next_report = 0.0
             while not stop.is_set():
+                if self.pending_sticky and self.apply_pending_sticky(user):
+                    break
                 now = time.monotonic()
                 # الدليل على أن المصدر لم يصمت هو بايتات تيك توك نفسها. تقدّم FFmpeg وحده لا
                 # يكفي: في وضع النسخ يفرّغ المخزن الداخلي لدقائق بعد صمت المصدر، فيبدو البث
@@ -1061,6 +1135,11 @@ class Sender:
                         self.sticky_mode=None
                         self.sticky_since=0.0
                         self._recovering_copy=False
+                        try:
+                            from ingest import hub
+                            hub.release_light(user)
+                        except Exception:
+                            pass
                 if (stall_limit and now - _fresh > 3 and not recent_attach and not tried_reattach
                         and not sess.get('force_stop')
                         and not sess.get('swapping')
@@ -1159,7 +1238,7 @@ class Sender:
                     self.session = None
                 self.set(status='', stalled=False, note='لم يبدأ FFmpeg أصلًا')
                 raise RelayStartError(sess.get('spawn_error') or 'تعذر بدء جلسة الإرسال')
-            _why = sess.get('stall_reason') or sess.get('error') or 'إيقاف عادي'
+            _why = self._close_reason(sess,p)
             if self.last_failure_side=='output' and not sess.get('connection_event'):
                 log_event(user,'CONNECTION_ERROR',{'scope':'youtube_rtmp','reason':_why[:300],
                     'ffmpeg_exit_code':p.poll()});sess['connection_event']=True

@@ -18,7 +18,7 @@ function harness() {
   const elements = new Map(ids.map(id => [id, {
     hidden: false, disabled: false, value: '', textContent: '', innerHTML: '', focus() {}
   }]));
-  const state = {active: clone(OLD), authorized: clone(NEW), automatic: false,
+  const state = {active: clone(OLD), authorized: clone(NEW), automatic: false, events: [],
     requests: [], prompts: [], alerts: [], accept: true, blockCheck: null, failCheck: false};
   const storage = new Map();
   const sandbox = {
@@ -36,7 +36,7 @@ function harness() {
       state.requests.push({url, method: opts.method, body, headers: opts.headers});
       let data, status = 200;
       if (url === '/api/youtube') data = {channel: clone(state.active), automatic: state.automatic,
-        configured: true, events: [], settings: {privacy:'public', title:'title', description:'description'}};
+        configured: true, events: clone(state.events), settings: {privacy:'public', title:'title', description:'description'}};
       else if (url === '/api/state') data = {tasks:[], logs:[], monitor_running:true, check_interval:20};
       else if (url === '/api/youtube/check') {
         if (state.blockCheck) await state.blockCheck;
@@ -64,7 +64,12 @@ function pass(name){passed++;console.log('PASS  '+name)}
 
 (async()=>{
   let h=harness();
+  h.state.events=[{username:'muhajer_iraqi',title:'Live event',phase:'live',youtube_status:'live',
+    source:'hd 720p',send_mode:'copy',pending_send_mode:'matchgop',output_seconds:60}];
   await h.refresh();
+  assert.match(h.elements.get('events').innerHTML,/وضع الإرسال الفعلي: copy/);
+  assert.match(h.elements.get('events').innerHTML,/الترميز الثابت ينتظر خانة: matchgop/);
+  pass('Per-event sender mode is shown instead of hiding an account-specific fallback behind the global preference');
   await h.click('ytcheck');
   assert.equal(h.read('checkedChannel.id'),NEW.id);
   assert.equal(h.state.active.id,OLD.id);

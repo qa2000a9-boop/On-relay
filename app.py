@@ -969,7 +969,7 @@ def state():
                 'relay_pid':rs.get('relay_pid'),'bytes_received':rs.get('bytes_received') or 0,
                 'last_data_time':rs.get('last_data_time'),'relay_alive':rs.get('relay_alive'),
                 'session_title':rs.get('session_title') or '','restarts':rs.get('restarts') or 0,
-                'source_age':rs.get('source_age'),
+                'source_age':rs.get('source_age'),'send_mode':rs.get('send_mode') or '',
                 'youtube_health':str(ye.get('youtube_health') or ''),
                 'youtube_issues':str(ye.get('youtube_issues') or '')[:120],
                 'youtube_status':str(ye.get('youtube_status') or ('relay' if rs.get('relay_alive') else (t.get('state') or '')))})
