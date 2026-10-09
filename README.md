@@ -112,3 +112,24 @@ PASSWORD=test DATA_DIR="$(mktemp -d)" sh verify.sh
 This application uses YouTube API Services to allow authenticated users to broadcast live content to their own YouTube channels.
 - By using this app, users agree to be bound by the [YouTube Terms of Service](https://www.youtube.com/t/terms) and [Google Privacy Policy](https://www.google.com/policies/privacy).
 - We do not store or share personal user data with third parties.
+
+
+## Per-account HD output (2026-10-10)
+
+`YOUTUBE_ACCOUNT_SEND_MODES` is an optional JSON object mapping usernames to
+`matchgop`, `fixed720`, or `fixed1080`. It takes precedence over the legacy
+`YOUTUBE_FORCE_TRANSCODE_USERS` group for listed accounts only, and uses the same
+encoder-slot limits. Invalid optional settings fall back to the legacy policy.
+
+The image sets `{"muhajer_iraqi":"fixed720"}`: 720×1280 H.264, 4000 kbit/s unless
+`VIDEO_BITRATE` overrides it. This avoids retaining a 360×640 matchgop canvas when
+TikTok later supplies HD. It does not create detail missing from an SD source.
+Other accounts retain their existing policy. Set the Space variable
+`YOUTUBE_ACCOUNT_SEND_MODES` to `{}` to restore the legacy group policy (restart
+required). The dashboard and `[QUALITY]` log distinguish encoder output from
+source metadata; these are not measurements of YouTube's playback renditions.
+
+Checks: `python test_quality_profile.py` covers override isolation, invalid config,
+persisted SD canvas, and unchanged matchgop locking. A local synthetic 1080×1920
+FFmpeg input was also encoded successfully as 720×1280 H.264 at a configured
+4000 kbit/s. Actual YouTube availability still requires a live playback check.

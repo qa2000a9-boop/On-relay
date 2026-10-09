@@ -17,6 +17,7 @@ assert '/api/download' not in (root/'app.py').read_text()
 print('PASS  no recorder / no video download API')
 PY
 
+python3 test_quality_profile.py
 python3 test_concurrency.py "$ROOT"
 python3 test_channel_switch.py "$ROOT"
 if command -v node >/dev/null 2>&1; then

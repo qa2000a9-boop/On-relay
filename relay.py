@@ -564,6 +564,16 @@ class Sender:
                    '-x264-params','nal-hrd=cbr:force-cfr=1:open-gop=0:scenecut=0:keyint=%s:min-keyint=30'%os.getenv('YOUTUBE_GOP','60'),
                    '-pix_fmt','yuv420p','-fps_mode','cfr',
                    '-colorspace','bt709','-color_primaries','bt709','-color_trc','bt709']
+        # Distinguish the source label from the actual encoder canvas in diagnostics.
+        if mode=='copy':
+            output_w=int((candidate or {}).get('width') or 0)
+            output_h=int((candidate or {}).get('height') or 0)
+        elif mode=='matchgop':
+            output_w,output_h=self._gop_w,self._gop_h
+        else:
+            output_w,output_h=width,height
+        self.set(output_resolution=('%sx%s'%(output_w,output_h)) if output_w and output_h else '',
+                 output_video_bitrate=bitrate if mode!='copy' else 'source')
         # Network output goes through the fifo pseudo-muxer instead of straight to flv.
         # fifo separates encoding from the RTMPS connection and reconnects transparently
         # when YouTube drops it, rather than killing the whole FFmpeg process. That is
@@ -1021,6 +1031,10 @@ class Sender:
             self.log(user, '[RELAY] بدء FFmpeg ← %s (%s؛ mode=%s)' % (candidate['label'],
                      'إعلان Enhanced-RTMP: hvc1' if '-rtmp_enhanced_codecs' in ' '.join(args)
                      else 'FLV تقليدي: لا إعلان hvc1', self.active_mode or 'unknown'))   # لا إعادة ترميز في هذا الوضع: انقطاع copy لا يترك عملية ورائها
+
+            self.log(user, '[QUALITY] output=%s bitrate=%s mode=%s' % (
+                self.data.get('output_resolution') or 'unknown',
+                self.data.get('output_video_bitrate') or 'unknown', self.active_mode))
 
             def read_errors():
                 # يصنّف أخطاء FFmpeg المختارة؛ لا يُسرّب stderr خامًا ولا روابط البث — الذيل

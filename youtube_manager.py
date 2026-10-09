@@ -2,7 +2,7 @@
 Each event carries the name/title/hashtags of the TikTok account it relays, and each
 account gets its own reusable ingestion stream so concurrent events never mix.
 Fail closed on ambiguous remote creates."""
-import os, re, subprocess, threading, time, uuid
+import os, re, subprocess, threading, time, uuid, json
 from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
 from urllib.parse import urlparse, urlunparse, quote
@@ -142,6 +142,18 @@ class ManagedYouTube:
     @staticmethod
     def forced_mode(user):
         """Optional per-account reliability mode; never forces every relay to burn CPU."""
+        # Per-account overrides precede the legacy group mode. This lets one SD-pinned
+        # event use a fixed HD canvas without changing other running broadcasters.
+        name=str(user or '').strip().lower().lstrip('@')
+        try:
+            profiles=json.loads(os.getenv('YOUTUBE_ACCOUNT_SEND_MODES','{}'))
+            if isinstance(profiles,dict):
+                for account,mode in profiles.items():
+                    if str(account).strip().lower().lstrip('@') == name:
+                        if mode in ('matchgop','fixed720','fixed1080'):
+                            return mode
+        except (ValueError,TypeError):
+            pass  # Invalid optional config must not disable the legacy safety policy.
         users={x.strip().lower().lstrip('@') for x in
                os.getenv('YOUTUBE_FORCE_TRANSCODE_USERS','').split(',') if x.strip()}
         if str(user or '').lower().lstrip('@') not in users:
@@ -418,6 +430,8 @@ class ManagedYouTube:
                 'status':s.get('status',''),'source':s.get('source',''),'output_seconds':s.get('output_seconds',0),
                 'send_mode':s.get('send_mode') or ev.get('sender_mode',''),
                 'pending_send_mode':s.get('pending_send_mode') or ev.get('sender_pending_mode',''),
+                'output_resolution':s.get('output_resolution') or '',
+                'output_video_bitrate':s.get('output_video_bitrate') or '',
                 # عمر آخر بايت من المصدر + حدّ الحارس: اللوحة تُظهر «المصدر صامت 12 ث» بدل أن
                 # يظن المشاهد أن البث ميت بينما الجلسة تعمل (ما حدث في تجمّد @viggoo313).
                 # صمت المصدر لحظة آخر قفل: يشرح في اللوحة سبب 187 (جوع تغذية لا رفض مستقبِل).
