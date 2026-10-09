@@ -356,7 +356,7 @@ def source_brief(item):
     nums=[int(n) for n in re.findall(r'\d+',res)]
     pretty=''
     if len(nums)>=2:
-        h=min(nums[0],nums[1])
+        h=max(nums[0],nums[1])
         pretty='%dp'%h if h>=144 else '%sx%s'%(nums[0],nums[1])
     elif nums:
         pretty='%dp'%nums[0]
@@ -970,8 +970,6 @@ def state():
                 'last_data_time':rs.get('last_data_time'),'relay_alive':rs.get('relay_alive'),
                 'session_title':rs.get('session_title') or '','restarts':rs.get('restarts') or 0,
                 'source_age':rs.get('source_age'),'send_mode':rs.get('send_mode') or '',
-                'output_resolution':rs.get('output_resolution') or '',
-                'output_video_bitrate':rs.get('output_video_bitrate') or '',
                 'youtube_health':str(ye.get('youtube_health') or ''),
                 'youtube_issues':str(ye.get('youtube_issues') or '')[:120],
                 'youtube_status':str(ye.get('youtube_status') or ('relay' if rs.get('relay_alive') else (t.get('state') or '')))})
