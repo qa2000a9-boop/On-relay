@@ -9,7 +9,6 @@ from pydantic import BaseModel
 from curl_cffi import requests
 import tiktok_auth
 from ingest import hub, env_rtmp_destination, rtmp_configured, format_session_title, APP_VERSION, max_concurrent_relays
-from guest_watch import GuestWatch, parse_hosts
 
 MSG=('تيك توك يحجب روابط البث لهذا الحساب (غرفة مقيدة بعمر 18+ أو جلسة تحتاج تحققًا)؛ '
      'الصق كوكيز الجلسة الكامل في لوحة «توكن تيك توك» ثم أعد المحاولة')
@@ -455,32 +454,6 @@ _direct_backoff={}
 _direct_unstable={}
 _direct_guard=threading.RLock()
 
-GUEST=GuestWatch(parse_hosts(os.getenv('GUEST_WATCH_HOSTS','')), log=log)
-
-def _guest_source(user, own):
-    """(obs, host) when @user is a guest on a watched host and that host is live; else None."""
-    if not GUEST.running:return None
-    host=GUEST.active_host(user)
-    if not host:return None
-    try:hobs=observe_session(host, force=True)
-    except Exception as e:
-        log(user,'[GUEST] @%s host observe failed: %s'%(user,type(e).__name__))
-        return None
-    if hobs.get('status')!='live' or not hobs.get('sources'):return None
-    nick=str((own or {}).get('nickname') or hobs.get('nickname') or user)
-    return {**hobs,'nickname':nick}, host
-
-_guest_logged={}
-
-def _guest_note(user, host):
-    """Log guest transitions only (the monitor runs every cycle)."""
-    if host:
-        if _guest_logged.get(user)!=host:
-            _guest_logged[user]=host
-            log(user,'[GUEST] @%s is a guest on @%s'%(user,host))
-    else:
-        _guest_logged.pop(user,None)
-
 def _oauth_automation_on():
     try:return bool(youtube.journal.read().get('enabled'))
     except Exception:return False
@@ -522,15 +495,9 @@ def _direct_loop(user, dest, stop):
                 log(user,'[MONITOR] @%s observe failed during relay: %s'%(user, msg[:120]))
                 if stop.wait(min(30, _direct_backoff.get(user, 2))):return
                 continue
-            src_host=''
             if obs.get('status')!='live':
-                gs=_guest_source(user, obs)
-                if not gs:
-                    log(user,'[MONITOR] @%s OFFLINE'%user)
-                    return
-                obs,src_host=gs
-            with _direct_guard:
-                if user in _direct_handles:_direct_handles[user]['src']=src_host
+                log(user,'[MONITOR] @%s OFFLINE'%user)
+                return
             if room and obs.get('room_id') and obs['room_id']!=room:
                 log(user,'[MONITOR] @%s room changed; clean source transition'%user)
                 _direct_unstable.pop(user, None)
@@ -586,7 +553,7 @@ def _direct_loop(user, dest, stop):
         with _direct_guard:_direct_handles.pop(user, None)
         log(user,'[MONITOR] @%s waiting'%user)
 
-def _maybe_start_direct(user, obs, src_host=''):
+def _maybe_start_direct(user, obs):
     """Start RTMPS relay when OAuth automation is off but an ingest destination exists."""
     if _oauth_automation_on():
         return
@@ -612,7 +579,7 @@ def _maybe_start_direct(user, obs, src_host=''):
     th=threading.Thread(target=_direct_loop, args=(user, dest, stop), daemon=True, name='direct-'+user)
     hub.update(user, thread=th, stop=stop)
     with _direct_guard:
-        _direct_handles[user]={'thread':th,'stop':stop,'sender':None,'src':src_host}
+        _direct_handles[user]={'thread':th,'stop':stop,'sender':None}
     log(user,'[RELAY] @%s starting (env RTMPS, OAuth not required)'%user)
     update(user, state='STARTING', status='بدء Relay')
     th.start()
@@ -811,11 +778,6 @@ def _check_account(user):
         out=throttle_failure(user,msg)
         if out:log(user,'[MONITOR] @%s %s'%(user,out))
         return
-    src_host=''
-    if obs.get('status')!='live':
-        gs=_guest_source(user, obs)
-        if gs:
-            obs,src_host=gs
     if obs.get('status')!='live':
         prev=None
         with lock:prev=(tasks.get(user) or {}).get('state')
@@ -859,21 +821,8 @@ def _check_account(user):
         if top:log(user,'[SOURCE] @%s selected %s'%(user,brief))
         if prev_room and prev_room!=obs.get('room_id') and relaying:
             log(user,'[MONITOR] @%s session/room changed; source will be refreshed'%user)
-    if src_host and hub.busy(src_host):
-        # Host is already published by this project on the single RTMPS key: never publish twice.
-        if relaying:
-            _stop_direct(user, 'guest on @%s (host already relayed)'%src_host)
-        _guest_note(user, src_host)
-        _set_state(user,'LIVE','LIVE · ضيف عند @%s (البث عبر @%s)'%(src_host,src_host),**extra)
-        return
-    if relaying:
-        with _direct_guard:cur_src=(_direct_handles.get(user) or {}).get('src','')
-        if cur_src!=src_host:
-            _stop_direct(user, 'guest source switch')
-            log(user,'[GUEST] @%s source switch: %s'%(user, ('guest on @%s'%src_host) if src_host else 'own room'))
-    _guest_note(user, src_host)
-    _set_state(user,'LIVE','LIVE' if not src_host else 'LIVE · ضيف عند @%s'%src_host,**extra)
-    _maybe_start_direct(user, obs, src_host)
+    _set_state(user,'LIVE','LIVE',**extra)
+    _maybe_start_direct(user, obs)
     if _oauth_automation_on() and not hub.busy(user) and (obs.get('sources') or []):
         try:
             youtube.nudge_live(user, obs)
@@ -1133,7 +1082,6 @@ def startup():
         except ValueError:continue
         tasks[u]=_blank_task();tasks[u]['enabled']=bool(enabled)
         if not enabled:tasks[u]['status']='متوقف'
-    GUEST.start()
     threading.Thread(target=monitor_loop,daemon=True,name='global-monitor').start()
     youtube.restore()
     log('system','[MONITOR] waiting')
