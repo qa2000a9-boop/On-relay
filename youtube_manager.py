@@ -33,9 +33,7 @@ class ManagedYouTube:
         self.destinations={} # username -> rtmps url (in-memory only, never persisted)
         self._ingest_routes={};self._ingest_preferred={}
         self.scan=max(8,int(os.getenv('YOUTUBE_SCAN_SECONDS') or os.getenv('CHECK_INTERVAL','20')))
-        # 180 ث: انتقال الضيف/جولة PK يُرجع فيه تيك توك «غير بث» لدقيقة تقريبًا (سجل 2026-10-10
-        # 22:29→22:30 أنهى الحدث بعد 40 ث بينما البث لم ينتهِ). الإنهاء الحقيقي يبقى مؤكدًا بعد هذه المهلة.
-        self.end_grace=max(15,int(os.getenv('YOUTUBE_END_GRACE','180')))
+        self.end_grace=max(15,int(os.getenv('YOUTUBE_END_GRACE','40')))
         self._unstable={}
         self._live_confirm={}
         self._rendition_pin={}

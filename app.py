@@ -280,8 +280,6 @@ def get_json(url,params,user=None):
 _observation_cache={}
 _observation_locks={}
 _observation_guard=threading.Lock()
-_uid_cache={}          # user -> numeric TikTok id (من user/room)
-_guest_logged={}       # user -> غرفة المذيع المضيف التي سُجّل الدخول إليها
 
 def _as_dict(x):
     return x if isinstance(x, dict) else {}
@@ -297,67 +295,8 @@ def observe_session(user,force=False):
         cached=_observation_cache.get(user)
         if cached and not force and time.monotonic()-cached[0]<15:return cached[1]
         result=_observe_session(user)
-        if result.get('status')!='live':
-            # الحساب قد يكون ضيفًا داخل بث مذيع آخر: غرفته الخاصة تبقى «منتهية» بينما البث الحي في غرفة الضيوف
-            try:
-                guest=_guest_observation(user)
-            except Exception:
-                guest=None
-            if guest:result=guest
         _observation_cache[user]=(time.monotonic(),result)
         return result
-
-def _guest_hosts_map():
-    """GUEST_HOSTS='guest:host,guest2:host2' (Space Variable). Explicit pairing for a guest whose
-    co-host session TikTok's public endpoints do not expose."""
-    out={}
-    for part in (os.getenv('GUEST_HOSTS') or '').split(','):
-        if ':' in part:
-            g,h=part.split(':',1)
-            if g.strip() and h.strip():out[g.strip().lstrip('@').lower()]=h.strip().lstrip('@').lower()
-    return out
-
-def _guest_observation(user):
-    """Account is not live in its own room. (1) Explicit GUEST_HOSTS pairing: if the paired host
-    is live, follow that room. (2) Otherwise check whether TikTok lists the account in the
-    linked users of another monitored live host."""
-    forced=_guest_hosts_map().get(str(user).lower())
-    if forced and forced!=str(user).lower():
-        try:
-            hobs=_observe_session(forced)
-        except Exception:
-            hobs=None
-        if hobs and hobs.get('status')=='live' and hobs.get('sources'):
-            if _guest_logged.get(user)!=hobs.get('room_id'):
-                _guest_logged[user]=hobs.get('room_id')
-                log(user,'[GUEST] @%s مقترن بالمذيع @%s (GUEST_HOSTS)؛ نرصد غرفة المضيف'%(user,forced))
-            return {'status':'live','room_id':str(hobs.get('room_id') or ''),'sources':hobs.get('sources') or [],
-                    'nickname':user,'live_title':str(hobs.get('live_title') or ''),'guest_of':forced}
-    uid=str(_uid_cache.get(user) or '')
-    if not uid.isdigit():return None
-    for other in enabled_accounts():
-        if other==user:continue
-        cached=_observation_cache.get(other)
-        if not cached or (cached[1] or {}).get('status')!='live':continue
-        host_room=str((cached[1] or {}).get('room_id') or '')
-        if not host_room.isdigit() or host_room=='0':continue
-        j=_as_dict(get_json('https://webcast.tiktok.com/webcast/room/info/',{'aid':1988,'room_id':host_room},other))
-        info=_as_dict(j.get('data'))
-        if str(info.get('status'))!='2':continue
-        if str(_as_dict(info.get('owner')).get('id_str') or info.get('owner_user_id') or '')==uid:continue
-        # الضيوف المرتبطون داخل الغرفة يظهرون في link_mic.linked_user_list (وقد يظهرون في linker_map أيضًا)
-        linked=_as_dict(info.get('link_mic')).get('linked_user_list') or []
-        linkers=[info.get('linker_map') or {}, linked]
-        if not any(linkers) or uid not in json.dumps(linkers,ensure_ascii=False):continue
-        sources=rank_sources(_as_dict(info.get('stream_url')))
-        if not sources:continue
-        if _guest_logged.get(user)!=host_room:
-            _guest_logged[user]=host_room
-            log(user,'[GUEST] @%s داخل بث @%s كضيف؛ نرصد غرفة المذيع المضيف'%(user,other))
-        return {'status':'live','room_id':host_room,'sources':sources,'nickname':user,
-                'live_title':str(info.get('title') or '').strip(),'guest_of':other}
-    _guest_logged.pop(user,None)
-    return None
 
 def _observe_session(user):
     """TikTok room lookup. Null liveRoom/user/data must be Offline, not a crash.
@@ -369,7 +308,6 @@ def _observe_session(user):
     j=_as_dict(get_json('https://www.tiktok.com/api-live/user/room',{'aid':1988,'uniqueId':user,'sourceType':54,'staleTime':0},user))
     d=_as_dict(j.get('data')); live=_as_dict(d.get('liveRoom')); person=_as_dict(d.get('user'))
     status=live.get('status')
-    if str(person.get('id') or '').isdigit():_uid_cache[user]=str(person.get('id'))
     room=str(person.get('roomId') or person.get('room_id') or live.get('roomId') or live.get('room_id') or '')
     nickname=str(person.get('nickname') or live.get('nickname') or '').strip()
     live_title=str(live.get('title') or '').strip()
