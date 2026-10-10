@@ -322,8 +322,10 @@ def _guest_observation(user):
         info=_as_dict(j.get('data'))
         if str(info.get('status'))!='2':continue
         if str(_as_dict(info.get('owner')).get('id_str') or info.get('owner_user_id') or '')==uid:continue
-        linkers=info.get('linker_map')
-        if not linkers or uid not in json.dumps(linkers,ensure_ascii=False):continue
+        # الضيوف المرتبطون داخل الغرفة يظهرون في link_mic.linked_user_list (وقد يظهرون في linker_map أيضًا)
+        linked=_as_dict(info.get('link_mic')).get('linked_user_list') or []
+        linkers=[info.get('linker_map') or {}, linked]
+        if not any(linkers) or uid not in json.dumps(linkers,ensure_ascii=False):continue
         sources=rank_sources(_as_dict(info.get('stream_url')))
         if not sources:continue
         if _guest_logged.get(user)!=host_room:
