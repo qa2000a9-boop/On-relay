@@ -443,6 +443,7 @@ def rank_sources(source):
 from youtube_manager import ManagedYouTube
 from relay import Sender, SourceStalled, RelayStartError
 from stream_monitor import read_events
+from telemetry import read_records as telemetry_records, status as telemetry_status
 def enabled_accounts():
     with lock:return [u for u,t in tasks.items() if t.get('enabled')]
 youtube=ManagedYouTube(FFMPEG,observe_session,log,enabled_accounts,ROOT/'youtube-api-state.json',headers_for=tiktok_headers)
@@ -526,6 +527,7 @@ def _direct_loop(user, dest, stop):
                 try:
                     log(user,'[RELAY] @%s starting'%user)
                     update(user, state='LIVE', source=brief, codec=cand.get('codec') or '', quality=cand.get('resolution') or '')
+                    sender.telemetry_context={'room_id':room,'path':'direct'}
                     ok=sender.send(user, tagged, dest, stop)
                     sent=bool(ok)
                     if sent:break
@@ -902,7 +904,7 @@ def health_detail():
     return {'application':'running','monitor':'running' if _monitor_alive.is_set() else 'stopped',
             'youtube_manager':'running' if mgr else 'stopped',
             'accounts':n,'active_relays':hub.active_count(),'last_monitor_cycle':_last_monitor_cycle,
-            'last_error':last_error,'last_error_user':last_error_user,'version':APP_VERSION,'rtmp_configured':rtmp_configured(),
+            'last_error':last_error,'last_error_user':last_error_user,'version':APP_VERSION,'telemetry':telemetry_status(),'rtmp_configured':rtmp_configured(),
             'oauth_configured':youtube.api.configured(),'metadata_automation':_oauth_automation_on(),
             'broadcasters':per}
 
@@ -912,6 +914,11 @@ def youtube_state():return youtube.snapshot()
 def stream_events(limit:int=200,broadcaster:str=''):
     rows=read_events(limit,broadcaster.strip().lstrip('@') or None)
     return {'count':len(rows),'events':rows,'file':'logs/stream_events.json'}
+@app.get('/api/telemetry')
+def telemetry_data(limit:int=200,broadcaster:str=''):
+    rows=telemetry_records(limit,broadcaster.strip().lstrip('@') or None)
+    return {'count':len(rows),'records':rows,'file':'telemetry/telemetry.jsonl',
+            'status':telemetry_status(),'retention':'manual_only_no_auto_delete'}
 @app.post('/api/youtube/check')
 def youtube_check():
     try:return {'channel':youtube.check()}

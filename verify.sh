@@ -32,6 +32,7 @@ python3 test_transition_ingest.py "$ROOT"
 python3 test_flv_bridge.py "$ROOT"
 python3 test_adaptive_format.py "$ROOT"
 python3 test_completion.py "$ROOT"
+python3 test_telemetry.py "$ROOT"
 # Optional heavy tests when ffmpeg exists
 if command -v ffmpeg >/dev/null 2>&1; then
   python3 test_watchdog.py "$ROOT"

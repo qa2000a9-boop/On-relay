@@ -9,6 +9,7 @@ from urllib.parse import urlparse, urlunparse, quote
 from curl_cffi import requests
 from relay import RelayStartError, Sender, SourceStalled, source_http_headers
 from stream_monitor import log_event
+from telemetry import record_event as telemetry_event
 import inspect
 
 from youtube_api import GoogleAPI, Journal, APIError
@@ -1143,6 +1144,8 @@ class ManagedYouTube:
                     destination = self.destinations.get(user) or destination
                     try:
                         self.log(user,'[RELAY] @%s starting (%s)'%(user,self._source_brief(candidate)))
+                        sender.telemetry_context={'event_key':key,'room_id':room_id,
+                                                  'broadcast_id':(self.journal.read()['events'].get(key) or {}).get('broadcast_id','')}
                         if sender.send(user,candidate,destination,stop,
                                        refresh=lambda: self._refresh_flv(user,getattr(sender,'current_candidate',None))):
                             sent=True
@@ -2090,6 +2093,12 @@ class ManagedYouTube:
         status=str(health.get('status') or '')
         log_event(user,'YOUTUBE_HEALTH',{'status':status or 'unknown','issues':issues,
                                          'issue_count':len(issues)})
+        _health_entry=self.senders.get(key)
+        _health_sender=_health_entry['sender'] if _health_entry and _health_entry.get('sender') else None
+        if _health_sender is not None and getattr(_health_sender,'telemetry_key',None):
+            telemetry_event(_health_sender.telemetry_key,user,'YOUTUBE_HEALTH',{
+                'status':status or 'unknown','issues':issues,'issue_count':len(issues)},
+                dedupe_key='youtube_health')
         self.event_update(key,youtube_health=status,youtube_issues=text,last_issues=text)
         if text and text!=prev:
             self.log(user,'يوتيوب يشخّص البث: '+text)

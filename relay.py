@@ -5,6 +5,14 @@ from urllib.parse import urlparse
 from curl_cffi import requests
 from flv_bridge import FLVBridge
 from stream_monitor import log_event, note_rtmp_open
+from telemetry import (
+    checkpoint as telemetry_checkpoint,
+    finish as telemetry_finish,
+    http_status_from_exception,
+    observe as telemetry_observe,
+    record_event as telemetry_event,
+    start_session as telemetry_start,
+)
 
 
 def source_http_headers(url, user=None, headers_for=None):
@@ -142,6 +150,8 @@ class Sender:
         self.last_failure_side=''   # 'source' or 'output'; stderr/backpressure outranks an aged meter
         self.trace_rtmp=False         # One failed startup enables redacted handshake diagnostics.
         self.active_mode=''         # exact FFmpeg mode, safe to expose in operational logs/state
+        self.telemetry_key=None     # Append-only diagnostics only; never used for control decisions.
+        self.telemetry_context={}   # Safe manager context (event/room labels), set before send().
         # Timestamps of source resolution changes seen by this sender (anti-flap window).
         self.flap=deque()
         self._format_fallback_last_attempt=0.0
@@ -294,6 +304,15 @@ class Sender:
         """Persist a redacted source event, then let the sender policy react to dimensions."""
         try:log_event(user,event,details)
         except Exception:pass
+        # Telemetry mirrors the already-redacted operational event only.  Its
+        # public functions are fail-open and non-blocking; no result is read
+        # back into any streaming decision.
+        telemetry_event(self.telemetry_key,user,event,details)
+        if event=='BITRATE_CHANGE' and isinstance(details,dict):
+            telemetry_observe(self.telemetry_key,{'source_bitrate_kbps':details.get('new_kbps')})
+        elif event=='STREAM_CONFIG' and isinstance(details,dict):
+            telemetry_observe(self.telemetry_key,{
+                'source_width':details.get('width'),'source_height':details.get('height')})
         if event=='RESOLUTION_CHANGE':
             self.note_format_change(user,details)
     def note_format_change(self,user='system',details=None):
@@ -837,6 +856,9 @@ class Sender:
                                          timeout=(5, min(8, read_timeout or 8)))
                 new_resp.raise_for_status()
             except Exception as e:
+                telemetry_event(self.telemetry_key,user,'SOURCE_OPEN_ERROR',{
+                    'stage':'reattach','error_type':type(e).__name__,
+                    'http_status':http_status_from_exception(e)})
                 self.log(user, '[RELAY] فشل فتح مصدر تيك توك البديل (%s)' % type(e).__name__)
                 return None
             if stop.is_set() or sess.get('force_stop') or p.poll() is not None:
@@ -996,19 +1018,50 @@ class Sender:
                  last_output_at=None, stalled=False, last_source_at=sess['last'], source_bytes=0)
         with self.lock:
             self.session = sess
+        # Telemetry session boundaries are observational only.  The key is
+        # never consulted by mode, watchdog, reconnect, or quality decisions.
+        tele_meta={'candidate_label':candidate.get('label'),'candidate_brief':candidate.get('brief'),
+                   'media':candidate.get('media'),'codec':candidate.get('codec'),
+                   'quality_name':candidate.get('quality_name'),'width':candidate.get('width'),
+                   'height':candidate.get('height'),'declared_bitrate_kbps':candidate.get('bitrate')}
+        if isinstance(self.telemetry_context,dict):
+            tele_meta.update(self.telemetry_context)
+        self.telemetry_key=telemetry_start(user,tele_meta)
+        tele_key=self.telemetry_key
+        tele_fields={}
+        tele_last_observe=time.monotonic()
+        tele_last_checkpoint=time.monotonic()
+        tele_last_source_bytes=0
+        tele_finished=False
+        def tele_finish(reason,extra=None):
+            nonlocal tele_finished
+            if tele_finished:return
+            tele_finished=True
+            telemetry_finish(tele_key,reason,extra)
+            if self.telemetry_key==tele_key:self.telemetry_key=None
         try:
             sess['src_metered'] = not hls          # HLS: FFmpeg يقرأ القائمة، فلا عدّاد مصدر لنا
             args = self.command(destination, candidate)
+            telemetry_observe(tele_key,{'mode':self.active_mode or self.send_mode(),
+                                        'source_width':candidate.get('width'),
+                                        'source_height':candidate.get('height'),
+                                        'declared_bitrate_kbps':candidate.get('bitrate')})
             if hls:  # noqa: E999 — HLS: بلا أنبوب stdin
                 # FFmpeg يفتح القائمة بنفسه: لا HTTP عندنا ولا ضخّ على stdin ⇒ الحارس هنا
                 # هو تقدّم FFmpeg نفسه (out_time)، لأن لا مصدر بايتات ثانٍ نقيسه.
                 p = subprocess.Popen(args, stdin=None, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             else:
-                response = requests.get(candidate['url'],
-                                         headers=source_http_headers(candidate.get('url'),user,self.headers_for),
-                                         impersonate='chrome', stream=True,
-                                         timeout=(10, read_timeout))
-                response.raise_for_status()
+                try:
+                    response = requests.get(candidate['url'],
+                                             headers=source_http_headers(candidate.get('url'),user,self.headers_for),
+                                             impersonate='chrome', stream=True,
+                                             timeout=(10, read_timeout))
+                    response.raise_for_status()
+                except Exception as e:
+                    telemetry_event(tele_key,user,'SOURCE_OPEN_ERROR',{
+                        'stage':'initial_open','error_type':type(e).__name__,
+                        'http_status':http_status_from_exception(e)})
+                    raise
                 p = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=subprocess.PIPE, bufsize=0)
             sess['spawned'] = True
@@ -1016,6 +1069,9 @@ class Sender:
             if destination.startswith(('rtmp://','rtmps://')):
                 note_rtmp_open(user,{'mode':self.active_mode or self.send_mode(),
                                      'codec':'h265' if self.hevc_payload(candidate) else 'h264'})
+                telemetry_event(tele_key,user,'RTMP_OPEN',{
+                    'mode':self.active_mode or self.send_mode(),
+                    'codec':'h265' if self.hevc_payload(candidate) else 'h264'})
             with self.lock:
                 self.process = p
             self.log(user, '[RELAY] بدء FFmpeg ← %s (%s؛ mode=%s)' % (candidate['label'],
@@ -1059,6 +1115,29 @@ class Sender:
             def read_progress():
                 try:
                     for line in iter(p.stdout.readline, b''):
+                        if b'=' in line:
+                            raw_name, raw_value = line.split(b'=', 1)
+                            name = raw_name.decode('ascii', 'ignore').strip()
+                            value = raw_value.decode('ascii', 'ignore').strip()
+                            # The same progress stream FFmpeg already emits is
+                            # parsed for diagnostics; no extra probe/process is
+                            # introduced and telemetry only updates memory here.
+                            try:
+                                if name == 'frame': tele_fields['ffmpeg_frame'] = int(value)
+                                elif name == 'fps': tele_fields['ffmpeg_fps'] = float(value)
+                                elif name == 'bitrate' and value not in ('', 'N/A'):
+                                    tele_fields['ffmpeg_bitrate_kbps'] = float(value.split('kbits/s', 1)[0])
+                                elif name == 'total_size': tele_fields['ffmpeg_total_size'] = int(value)
+                                elif name == 'dup_frames': tele_fields['ffmpeg_dup_frames'] = int(value)
+                                elif name == 'drop_frames': tele_fields['ffmpeg_drop_frames'] = int(value)
+                                elif name == 'speed' and value not in ('', 'N/A'):
+                                    tele_fields['ffmpeg_speed'] = float(value.rstrip('x'))
+                                elif name == 'progress':
+                                    snapshot = dict(tele_fields)
+                                    snapshot['output_seconds'] = max(0.0, progress['seconds'])
+                                    telemetry_observe(tele_key, snapshot)
+                            except (TypeError, ValueError):
+                                pass
                         if line.startswith(b'out_time_us='):
                             try:
                                 seconds = int(line.split(b'=', 1)[1]) / 1000000
@@ -1208,6 +1287,25 @@ class Sender:
                 if pump is not None and not pump.is_alive() and response is not None and not stop.is_set():
                     if sess['force_stop'] or ((sess['error'] or sess['ended']) and not recent_attach):
                         break
+                if now - tele_last_observe >= 15.0:
+                    elapsed_tele = max(0.001, now - tele_last_observe)
+                    snap_tele = self.snapshot()
+                    current_bytes = float(snap_tele.get('source_bytes') or 0)
+                    tele_sample = {
+                        'output_seconds': max(0.0, progress['seconds']),
+                        'source_age_seconds': max(0.0, now - sess['last']),
+                        'source_bytes_total': current_bytes,
+                        'mode': self.active_mode or self.send_mode(),
+                    }
+                    if sess.get('src_metered'):
+                        tele_sample['source_bps'] = max(
+                            0.0, (current_bytes - tele_last_source_bytes) * 8.0 / elapsed_tele)
+                    telemetry_observe(tele_key, tele_sample)
+                    tele_last_source_bytes = current_bytes
+                    tele_last_observe = now
+                    if now - tele_last_checkpoint >= 60.0:
+                        telemetry_checkpoint(tele_key, 'periodic')
+                        tele_last_checkpoint = now
                 time.sleep(1)
         except (OSError, ValueError) as e:
             if p is None:
@@ -1215,6 +1313,9 @@ class Sender:
                 self.log(user, '[RELAY] فشل بدء الإرسال: %s' % sess['spawn_error'])
             log_event(user,'CONNECTION_ERROR',{'scope':self.last_failure_side or 'startup',
                 'error_type':type(e).__name__,'stage':'open'});sess['connection_event']=True
+            telemetry_event(tele_key,user,'SESSION_FAILURE',{
+                'scope':self.last_failure_side or 'startup','stage':'open',
+                'error_type':type(e).__name__})
             raise
         except SourceStalled as e:
             sess['stall_reason'] = str(e)
@@ -1222,6 +1323,9 @@ class Sender:
                 self.last_failure_side = 'source'
             log_event(user,'CONNECTION_ERROR',{'scope':self.last_failure_side,
                 'error_type':type(e).__name__,'reason':str(e)[:300]});sess['connection_event']=True
+            telemetry_event(tele_key,user,'SESSION_FAILURE',{
+                'scope':self.last_failure_side,'stage':'watchdog',
+                'error_type':type(e).__name__,'reason':str(e)[:300]})
             tag = 'خرج الإرسال' if self.last_failure_side == 'output' else 'المصدر'
             self.log(user, '[WATCHDOG] توقف %s: %s' % (tag, e))
             raise
@@ -1237,6 +1341,9 @@ class Sender:
                 with self.lock:
                     self.session = None
                 self.set(status='', stalled=False, note='لم يبدأ FFmpeg أصلًا')
+                tele_finish('start_failed',{'spawn_error':sess.get('spawn_error') or '',
+                    'source_bytes':self.data.get('source_bytes',0),
+                    'mode':self.active_mode or ''})
                 raise RelayStartError(sess.get('spawn_error') or 'تعذر بدء جلسة الإرسال')
             _why = self._close_reason(sess,p)
             if self.last_failure_side=='output' and not sess.get('connection_event'):
@@ -1259,6 +1366,11 @@ class Sender:
                     self.log(user, '[CLEANUP] ⚠ خيط القراءة ما زال يعمل؛ سيُترك كـ daemon ويُعاد الرصد')
             with self.lock:
                 self.session = None
+            tele_finish(_why or sess.get('error') or 'session_ended',{
+                'ffmpeg_exit_code':p.poll(),'output_seconds':round(max(0.0,progress['seconds']),3),
+                'source_bytes':self.data.get('source_bytes',0),
+                'last_failure_side':self.last_failure_side or '',
+                'mode':self.active_mode or '','orphan':bool(sess.get('orphan'))})
         if sess['orphan']:
             raise RuntimeError('بقيت عملية/خيط من جلسة سابقة؛ تُراجع قبل جلسة جديدة')
         return progress['seconds'] > 0
