@@ -209,6 +209,61 @@ class EventModePersistenceTests(unittest.TestCase):
         self.assertNotIn('alice',self.manager._sender_pending)
 
 
+class IdleHousekeepingTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory(prefix='idle-clean-')
+        self.addCleanup(self.tmp.cleanup)
+        self.path=pathlib.Path(self.tmp.name)/'journal.json'
+        self.manager=ManagedYouTube('/bin/true',lambda u:None,lambda *a:None,lambda:['alice'],self.path)
+        self.manager.idle_reset_seconds=600.0
+        self.manager.journal.change(lambda d:(d['streams'].update({'alice':{'id':'STREAM1'}}),
+                                              d.update(channel={'id':'CHAN','title':'قناتي'})))
+        self.manager._sender_sticky['alice']='matchgop'
+        self.manager._sender_gop['alice']=(720,1280)
+        self.manager.hammer['alice']=3
+        self.manager.destinations['alice']='rtmps://cached.example.invalid/live/KEY'
+
+    def test_no_clean_before_full_idle_threshold_then_clean_once(self):
+        m=self.manager
+        self.assertFalse(m.idle_housekeeping(now=1000.0))          # يبدأ المؤقّت فقط
+        self.assertFalse(m.idle_housekeeping(now=1599.0))
+        self.assertEqual(m._sender_sticky.get('alice'),'matchgop')
+        self.assertTrue(m.idle_housekeeping(now=1600.0))
+        self.assertEqual(m._sender_sticky,{})
+        self.assertEqual(m._sender_gop,{})
+        self.assertEqual(m.hammer,{})
+        self.assertEqual(m.destinations,{})
+        self.assertFalse(m.idle_housekeeping(now=9999.0))          # مرة واحدة في كل خمول
+
+    def test_clean_preserves_channel_binding_streams_and_settings(self):
+        m=self.manager
+        m.idle_housekeeping(now=0.0);m.idle_housekeeping(now=600.0)
+        d=m.journal.read()
+        self.assertEqual(d['channel'],{'id':'CHAN','title':'قناتي'})
+        self.assertEqual(d['streams']['alice']['id'],'STREAM1')
+        self.assertIn('title',d['settings'])
+        self.assertGreater(d.get('last_idle_clean') or 0,0)
+
+    def test_any_event_counts_as_activity_and_restarts_the_timer(self):
+        m=self.manager
+        key='alice:room'
+        event={'username':'alice','session_key':key,'room_id':'room','broadcast_id':'VIDEO',
+               'title':'test','nickname':'Alice','phase':'live','youtube_status':'live','closing':False}
+        m.journal.change(lambda d:d['events'].update({key:event}))
+        self.assertFalse(m.idle_housekeeping(now=1000.0))
+        self.assertFalse(m.idle_housekeeping(now=99999.0))         # حدث موجود = نشاط
+        self.assertEqual(m._sender_sticky.get('alice'),'matchgop')
+        m.journal.change(lambda d:d['events'].pop(key,None))
+        self.assertFalse(m.idle_housekeeping(now=100000.0))        # المؤقّت من الصفر
+        self.assertFalse(m.idle_housekeeping(now=100599.0))
+        self.assertTrue(m.idle_housekeeping(now=100600.0))         # خمول جديد = تنظيف جديد
+
+    def test_zero_disables_housekeeping(self):
+        self.manager.idle_reset_seconds=0.0
+        self.assertFalse(self.manager.idle_housekeeping(now=10**9))
+        self.assertEqual(self.manager._sender_sticky.get('alice'),'matchgop')
+
+
 @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'),'FFmpeg and ffprobe required')
 class RealResolutionTransitionTests(unittest.TestCase):
     def setUp(self):

@@ -70,6 +70,15 @@ class ManagedYouTube:
         # السقف، و0 يطفئ الاحتفاظ.
         self.hold_seconds=max(0.0,float(os.getenv('YOUTUBE_OBS_HOLD_SECONDS','900')))
         self._held={};self._last_force_at={};self.hammer={};self.retry_at={};self._offline_logged=set();self._gate_note_at={};self.auth_pause={};self.starve={};self._hold_notes={};self.last_seen_status={};self._blocked403={};self._skip_probe_once={};self._skip_hold=set();self._loop_miss={}
+        # تنظيف خامل تلقائي: بلا أي بث لفترة مستمرة تتراكم بقايا التكيّف (وضع ترميز
+        # لاصق matchgop ومقاسه، تثبيت جودة، عدّادات تأجيل، رصد محفوظ) فتبدأ الجلسة
+        # التالية من حالة متعبة بدل حالة نظيفة. بعد YOUTUBE_IDLE_RESET_SECONDS من
+        # غياب البث الكامل تُصفَّر هذه البقايا مرة واحدة في كل فترة خمول، والرصد
+        # لا يتوقف لحظة. 0 يعطّل الميزة.
+        self._idle_since=None;self._idle_cleaned=False
+        try:self.idle_reset_seconds=float(os.getenv('YOUTUBE_IDLE_RESET_SECONDS','600'))
+        except (TypeError,ValueError):self.idle_reset_seconds=600.0
+        if self.idle_reset_seconds<0:self.idle_reset_seconds=0.0
         # هل تقبل دالة الرصد المحقونة force=؟ (app.py يفعّلها؛ الاختبارات قد لا تفعل)
         try:self._observe_force='force' in inspect.signature(self.observe).parameters
         except (TypeError,ValueError):self._observe_force=False
@@ -742,6 +751,75 @@ class ManagedYouTube:
         if dropped:
             self.log(user or 'system', '[WATCHDOG] أُلغي تأجيل إعادة الاتصال (%d حدث) — %s' % (dropped, why))
         return dropped
+
+    def _broadcast_active(self):
+        """هل يوجد بث فعلي الآن؟ عند الشك نجيب «نعم»: التنظيف لا يجوز أن يخمّن.
+
+        نشاط = حدث في السجل، أو خيط إشراف/FFmpeg حيّ، أو ناشر عند RelayHub.
+        حدث محفوظ بلا مرسل (بث يوتيوب قابل للاستئناف) يبقى نشاطًا: إنهاؤه شأن
+        دورة حياة الحدث نفسها، لا مكنسة الخمول.
+        """
+        try:
+            if self.journal.read().get('events'):return True
+        except Exception:
+            return True
+        for entry in list(self.senders.values()):
+            try:
+                if entry.get('thread') and entry['thread'].is_alive():return True
+                snd=entry.get('sender')
+                if snd and snd.alive():return True
+            except Exception:
+                return True
+        try:
+            if hub.active_count():return True
+        except Exception:
+            pass
+        return False
+
+    def idle_housekeeping(self, now=None):
+        """تصفير بقايا التكيّف المتراكمة بعد غياب بث كامل مستمر — مرة في كل خمول.
+
+        ما يُمسح: حالة ذاكرة متطايرة فقط (أوضاع ترميز لاصقة ومقاساتها، تثبيتات
+        جودة، قوائم مصادر غير مستقرة، رصد محفوظ، عدّادات تأجيل/جوع، وجهات RTMPS
+        المحفوظة في الذاكرة لتُعاد قراءتها طازجة من YouTube API عند البث التالي).
+        ما لا يُمسّ أبدًا: ربط القناة، مصادر الاستقبال القابلة لإعادة الاستخدام،
+        إعدادات المشغّل، سجل الأحداث، أو أي توكن — حذف ملف السجل نفسه كان سيضيّع
+        الربط ويحوّل «تنظيفًا» إلى كسر. الرصد يستمر أثناء ذلك وبعده بلا توقف.
+        """
+        if self.idle_reset_seconds<=0:return False
+        now=time.monotonic() if now is None else float(now)
+        if self._broadcast_active():
+            self._idle_since=None;self._idle_cleaned=False
+            return False
+        if self._idle_since is None:
+            self._idle_since=now;return False
+        idle_for=now-self._idle_since
+        if self._idle_cleaned or idle_for<self.idle_reset_seconds:return False
+        cleared=[]
+        for name in ('_sender_sticky','_sender_gop','_sender_pending','_rendition_pin',
+                     '_quality_fallback','_unstable','_held','_skip_hold','_loop_miss',
+                     'starve','hammer','retry','retry_at','_offline_logged','_live_confirm'):
+            store=getattr(self,name,None)
+            if isinstance(store,(dict,set)) and store:
+                store.clear();cleared.append(name)
+        if self.destinations:
+            self.destinations.clear();cleared.append('destinations')
+        self._ingest_routes.clear();self._ingest_preferred.clear()
+        try:
+            for user in list(hub.light_reservations):
+                hub.release_light(user)
+        except Exception:
+            pass
+        try:self.journal.change(lambda d:d.update(last_idle_clean=time.time()))
+        except Exception:pass
+        self._idle_cleaned=True
+        try:log_event('system','IDLE_AUTOCLEAN',{'idle_seconds':int(idle_for),
+                                                  'cleared_stores':len(cleared)})
+        except Exception:pass
+        self.log('system','[IDLE] لا بث منذ %.0f ث؛ نُظّفت بقايا حالة التكيّف المتراكمة '
+                          'تلقائيًا (%d مخزنًا) والرصد مستمر 24/7 — ربط القناة والإعدادات '
+                          'والتوكنات لم تُمس'% (idle_for,len(cleared)))
+        return True
 
     def _event_key_for_user(self,user):
         for key,ev in self.journal.read()['events'].items():
@@ -2047,6 +2125,11 @@ class ManagedYouTube:
                         # was skipped forever when a supervisor thread lived but its FFmpeg
                         # child had died.  The event then remained live/noData indefinitely.
                         self.restart_dead_senders()
+                        # مكنسة الخمول: بلا بث لفترة مستمرة تُصفَّر بقايا التكيّف
+                        # المتراكمة مرة واحدة، والرصد نفسه لا يتوقف أبدًا (24/7).
+                        # أي فشل فيها لا يجوز أن يقتل المدير فيُبتلع بصمت تشغيلي.
+                        try:self.idle_housekeeping()
+                        except Exception:pass
                     d=self.journal.read()
                     if not d['enabled'] and not d['events']:self.set_status('الأتمتة معطلة؛ لا إرسال ولا إنشاء أحداث')
                     def _dead_sender(e):
