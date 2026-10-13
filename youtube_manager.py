@@ -24,6 +24,9 @@ class ManagedYouTube:
         # Supervisor backoff: 1s after a healthy run, doubling to a cap while a fault persists.
         self.retry_min=max(1.0,float(os.getenv('YOUTUBE_RETRY_MIN','1')))
         self.retry_max=max(self.retry_min,float(os.getenv('YOUTUBE_RETRY_MAX','60')))
+        self._publish_wait={}   # username -> انتظار نشر مفروض قبل المحاولة التالية (انضباط قبول مقعد يوتيوب)
+        self.publish_settle=max(0.0,float(os.getenv('YOUTUBE_PUBLISH_SETTLE_SECONDS','10')))
+        self.publish_max_defer=max(self.publish_settle,float(os.getenv('YOUTUBE_PUBLISH_MAX_DEFER_SECONDS','20')))
         self.retry={}          # username -> current backoff seconds
         self.shutdown=threading.Event()
         self.headers_for=headers_for or (lambda user:{})
@@ -362,7 +365,7 @@ class ManagedYouTube:
             dd.update(channel=dict(new),enabled=False,events={},streams={})
         # One atomic journal replacement; no YouTube event update/delete/transition call.
         self.journal.change(change)
-        self.destinations.clear();self._ingest_routes.clear();self._ingest_preferred.clear();self._blocked403.clear();self.retry.clear()
+        self.destinations.clear();self._ingest_routes.clear();self._ingest_preferred.clear();self._ingest_open_failures.clear();self._ingest_route_blocked.clear();self._publish_wait.clear();self._blocked403.clear();self.retry.clear()
         self.clear_pacing(None,'تبديل القناة المفوضة')
         self.last_logged=None
         self.set_status('القناة الجديدة معتمدة؛ الأتمتة معطلة حتى تفعيلها')
@@ -553,14 +556,17 @@ class ManagedYouTube:
         لا إعادة قراءة المفتاح ولا تغيير الترميز."""
         try:snap=sender.snapshot() or {}
         except Exception:snap={}
+        if 'output_seconds' not in snap:return False  # لا حكم بلا دليل إيجابي
         if float(snap.get('output_seconds') or 0)>0:return False
         return str(snap.get('rtmp_phase') or '') in ('','opening','handshake')
 
-    def fallback_ingest_route(self,user):
-        """المسار غير الأساسي لم يفتح الاتصال أصلًا مرتين متتاليتين: أُغلق هذا المسار
-        حتى يثبت مسار آخر، ورجع التفضيل إلى الأساسي بنفس المفتاح والحدث. بلا هذا كان
-        ensure_stream يُعيد تثبيت العنوان البديل غير القابل للوصول في كل تجديد فتموت
-        كل محاولة قبل أول إطار (حادثة 2026-10-14: بث حيّ لم يبدأ على يوتيوب أبدًا)."""
+    def rotate_ingest_route(self,user):
+        """المسار الحالي لم يفتح الاتصال أصلًا مرتين متتاليتين (لا إطار واحد): يُحظر
+        ويُنتقل إلى المسار الآخر بنفس المفتاح والحدث — بالاتجاهين. بلا هذا كان
+        ensure_stream يُعيد تثبيت العنوان غير القابل للوصول في كل تجديد فتموت كل
+        محاولة قبل أول إطار (حادثة 2026-10-14: بث حيّ لم يبدأ على يوتيوب أبدًا).
+        إن كان المساران محظورين فالانقطاع خارجي: يُعاد ضبط الحظر ويُكمل التناوب
+        البطيء المُهدَّأ بدل التوقف."""
         routes=self._ingest_routes.get(user) or {}
         d=self.journal.read()
         if (routes.get('channel_id')!=(d.get('channel') or {}).get('id') or
@@ -569,14 +575,38 @@ class ManagedYouTube:
         choices=routes.get('urls') or []
         if len(choices)<2:return False
         pref=int(self._ingest_preferred.get(user,0) or 0)
-        if pref<=0 or pref>=len(choices):return False
-        self._ingest_route_blocked.setdefault(user,set()).add(pref)
-        self._ingest_preferred[user]=0
-        self.destinations[user]=choices[0]
+        if pref<0 or pref>=len(choices):return False
+        blocked=self._ingest_route_blocked.setdefault(user,set())
+        blocked.add(pref)
+        others=[i for i in range(len(choices)) if i!=pref and i not in blocked]
+        if not others:
+            blocked.clear();blocked.add(pref)
+            others=[i for i in range(len(choices)) if i!=pref]
+            if not others:return False
+        target=others[0]
+        self._ingest_preferred[user]=target
+        self.destinations[user]=choices[target]
         self._ingest_open_failures.pop(user,None)
-        self.log(user,'[RECOVERY] مستقبل RTMPS البديل لم يفتح الاتصال أصلًا مرتين (لا إطار واحد مُرسل)؛ '
-                      'أُغلق هذا المسار حتى يثبت مسار، ورجعنا إلى المستقبل الأساسي بنفس المفتاح والحدث')
+        self.log(user,'[RECOVERY] مسار الاستقبال الحالي لم يفتح الاتصال أصلًا مرتين (لا إطار واحد مُرسل)؛ '
+                      'حُظر هذا المسار حتى يثبت آخر، وانتقلنا إلى المسار الآخر بنفس المفتاح والحدث')
         return True
+
+    def fallback_ingest_route(self,user):
+        return self.rotate_ingest_route(user)
+
+    def _pace_publish(self,user,n):
+        """تهدئة نشر بعد موت خرج: يوتيوب لا يحرّر مقعد استقبال البث لحظة اختفاء
+        المُرمِّز؛ اتصال جديد أسرع من التحرير يُرفض (EOF/187 عند ~11 ث) فيولّد حلقة
+        رفض لا نهائية — موثّق بتجارب مشغّلين وبقياسنا (إعادة اتصال بعد 2-3 ث = موت
+        مؤكد). الانتظار 10 ث +5 لكل موتة حتى سقف 20 ث: تهدئة كافية لتحرير المقعد،
+        وأقصر بكثير من تصاعد 20/40/80/120 القديم — عودة سريعة بلا عاصفة."""
+        desired=min(self.publish_max_defer,self.publish_settle+5.0*max(0,int(n)-1))
+        self._publish_wait[user]=desired
+        self.retry[user]=desired
+        ready=time.monotonic()+desired
+        for k,ev in self.journal.read()['events'].items():
+            if ev.get('username')==user:self.retry_at[k]=ready
+        return desired
 
     def ensure_stream(self,user):
         d=self.journal.read();st=d['streams'].get(user) or {}
@@ -841,7 +871,7 @@ class ManagedYouTube:
                 store.clear();cleared.append(name)
         if self.destinations:
             self.destinations.clear();cleared.append('destinations')
-        self._ingest_routes.clear();self._ingest_preferred.clear();self._ingest_open_failures.clear();self._ingest_route_blocked.clear()
+        self._ingest_routes.clear();self._ingest_preferred.clear();self._ingest_open_failures.clear();self._ingest_route_blocked.clear();self._publish_wait.clear()
         try:
             for user in list(hub.light_reservations):
                 hub.release_light(user)
@@ -1249,7 +1279,10 @@ class ManagedYouTube:
                     # المصدر صامت الآن: دورة قصيرة ثم رصد جديد، لا نقر متواصل على CDN ميت.
                     if stop.wait(0.5):return
                     continue
-                self.retry[user]=self.retry_min if sent else min(self.retry_max,self._backoff(user)*2)
+                paced=float(self._publish_wait.get(user,0) or 0)
+                # تهدئة النشر تسبق حتى «أُرسل بنجاح»: جلسة سلّمت ثم ماتت بخرج ميت تحتاج
+                # تحرير مقعد يوتيوب مثلها مثل التي لم تُسلّم — وإلا عادت العاصفة من باب sent.
+                self.retry[user]=paced if paced else (self.retry_min if sent else min(self.retry_max,self._backoff(user)*2))
                 if sent and sender.alive():
                     # FFmpeg owns the connection now; only watch for it ending.
                     sender.wait_until(lambda:sender.alive(),stop)
@@ -1270,6 +1303,7 @@ class ManagedYouTube:
         # مسار أثبت نفسه: تُنسى إخفاقات الفتح وحظر المسارات (قد يتعافى البديل لاحقًا)
         self._ingest_open_failures.pop(user, None)
         self._ingest_route_blocked.pop(user, None)
+        self._publish_wait.pop(user, None)
         cleared = 0
         for k in list(self.retry_at):
             if self.journal.read()['events'].get(k, {}).get('username') == user:
@@ -1311,26 +1345,26 @@ class ManagedYouTube:
                          % (gap, code, '؛ أُلغي تأجيل سابق' if was is not None else ''))
             self.retry[user] = self.retry_min
             return
-        if output_side and int(self._ingest_preferred.get(user,0) or 0)>0 and self._never_opened(sender):
-            # مسار بديل لم يفتح الاتصال أصلًا (TLS/وصول، لا إطار واحد): عقوبات «الوجهة
-            # أغلقت بعد بدء النشر» لا تنطبق — العنوان غير قابل للوصول من هنا. محاولة فتح
-            # ثانية فورية، ثم رجوع قسري إلى الأساسي بلا بقايا تأجيل تراكمت على البديل.
+        if not output_side:
+            self._publish_wait.pop(user,None)
+        if output_side and self._never_opened(sender):
+            # مسار لم يفتح الاتصال أصلًا (TLS/وصول، لا إطار واحد): عقوبات «الوجهة أغلقت
+            # بعد بدء النشر» لا تنطبق — العنوان غير قابل للوصول من هنا الآن. محاولة فتح
+            # ثانية مُهدَّأة، ثم تدوير قسري إلى المسار الآخر وحظر هذا المسار.
             opens=int(self._ingest_open_failures.get(user,0) or 0)+1
             self._ingest_open_failures[user]=opens
-            if opens>=2 and self.fallback_ingest_route(user):
+            if opens>=2 and self.rotate_ingest_route(user):
                 self.hammer.pop(user,None)
                 for k,ev in self.journal.read()['events'].items():
-                    if ev.get('username')==user:
-                        self.retry_at.pop(k,None)
-                        if str(ev.get('note') or '').startswith('إعادة الاتصال مؤجّلة'):
-                            self.event_note(k,'')
-                self.retry[user]=self.retry_min
+                    if ev.get('username')==user and str(ev.get('note') or '').startswith('إعادة الاتصال مؤجّلة'):
+                        self.event_note(k,'')
+                self._pace_publish(user,2)
                 return
             if opens==1:
-                self.retry[user]=self.retry_min
-                self.log(user,'[WATCHDOG] مستقبل RTMPS البديل لم يفتح الاتصال أصلًا (لا إطار مُرسل)؛ محاولة فتح ثانية فورية قبل الحكم على المسار')
+                self._pace_publish(user,1)
+                self.log(user,'[WATCHDOG] مسار الاستقبال الحالي لم يفتح الاتصال أصلًا (لا إطار مُرسل)؛ محاولة فتح ثانية مُهدَّأة قبل الحكم على المسار')
                 return
-            # تعذّر الرجوع (تغيّرت الملكية؟): يكمل مسار العقوبات الطبيعي أدناه
+            # تعذّر التدوير (تغيّرت الملكية؟): يكمل مسار العقوبات الطبيعي أدناه
         if lasted >= 25:
             # نفس الدالة التي يستدعيها المرسل وهو يعمل: نسخة واحدة من التعافي لا نسختان.
             # A confirmed output failure still becomes attempt #1 after clearing old history;
@@ -1352,7 +1386,7 @@ class ManagedYouTube:
             except Exception as e:
                 self.log(user, '[WATCHDOG] تعذر تحديث عنوان الاستقبال بعد فشل الخرج: '+self.safe_error(e)[:100])
         if output_side and n == 2 and self.switch_ingest_route(user):
-            self.retry[user]=self.retry_min
+            self._pace_publish(user,2)
             return
         if output_side and (n == 2 or (n == 3 and self._ingest_preferred.get(user))):
             try:snap=sender.snapshot() or {}
@@ -1362,7 +1396,7 @@ class ManagedYouTube:
                 if sender.request_sticky('matchgop', user,
                         'تكرر رفض/انسداد خرج RTMPS مع وصول المصدر — توحيد H.264/AAC وGOP قبل المحاولة التالية'):
                     self._sender_sticky[user]='matchgop'
-                    self.retry[user]=self.retry_min
+                    self._pace_publish(user,n)
                     self.log(user, '[RECOVERY] سيُعاد الإرسال فورًا بـ matchgop ثابت بدل تكرار COPY المرفوض')
                     return
         # حالة الحدث تُبدّل الحكم: إن لم يكن قد شُغِّل بعد (ready/created) فالحافة لا تقبل نشرًا
@@ -1395,15 +1429,14 @@ class ManagedYouTube:
                 except Exception as e:
                     self.log(user, '[WATCHDOG] تعذر تجديد عنوان الاستقبال: ' + self.safe_error(e)[:120])
         if n >= 3:
-            # أرضية 20 ث × تصاعد هندسي: retry_min=1 في الصورة كان يجعل الطلعة الثالثة «2 ث»
-            # (لا شيء يتغيّر فعليًا)، لذا الحدّ الأدنى 20 ث ثم 40 و80 حتى 120.
-            wait = min(120.0, max(20.0, self.retry_min) * (2 ** (n - 3)))
-            self.retry[user] = max(self.retry.get(user, 0) or 0, wait)
-            for k in [k for k, ev in self.journal.read()['events'].items() if ev.get('username') == user]:
-                self.retry_at[k] = time.monotonic() + wait        # يقفل start_sender من tick() نفسه
+            # تهدئة مقعد الاستقبال بسقف 20 ث (كانت تتصاعد 20/40/80/120 فتطيل غياب
+            # المشاهدين دقائق بعد أن يكون المصدر قد عاد منذ زمن).
+            wait = self._pace_publish(user, n)        # يقفل start_sender من tick() نفسه
             self.log(user, '[WATCHDOG] الوجهة أغلقت الاتصال بعد %.0f ث (رمز %s) — المرة %d: تأجيل إعادة الاتصال إلى %d ث بدل النقر على حافة ترفض%s'
                      % (lasted, code, n, int(self._backoff(user)),
                         '؛ السبب المعلوم: الحدث لم يُشغَّل بعد' if not_started else ''))
+        elif output_side:
+            self._pace_publish(user, n)
         return
 
     def _backoff(self,user):

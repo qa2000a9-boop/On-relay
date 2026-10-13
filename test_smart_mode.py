@@ -170,5 +170,44 @@ class ManagerClearTests(unittest.TestCase):
         self.assertNotIn('alice', manager._sender_gop)
 
 
+class FormatLockTests(unittest.TestCase):
+    """مصدر بفاصل إطارات مفتاحية مضطرب (قياس الجسر) لا يُنسخ: يُطبَّع حتى نهاية
+    جلسة الناشر، لأن يوتيوب يشترط GOP ثابتًا ~2 ث والنسخ يمرّر الاضطراب كما هو."""
+
+    def test_keyframe_instability_locks_auto_to_matchgop(self):
+        sender = Sender('/bin/true', lambda *a: None)
+        sender.current_candidate = {'codec': 'h264', 'label': 'hd · 720x1440 · H264'}
+        with patch.dict(os.environ, {'YOUTUBE_SEND_MODE': 'auto'}):
+            self.assertEqual(sender.send_mode(), 'copy')
+            sender.format_unstable = True
+            self.assertEqual(sender.send_mode(), 'matchgop')
+
+    def test_bridge_keyframe_change_sets_the_lock(self):
+        sender = Sender('/bin/true', lambda *a: None)
+        with patch('relay.log_event', lambda *a, **k: None):
+            sender._bridge_event('alice', 'KEYFRAME_CHANGE',
+                                 {'old_interval_ms': 1900.0, 'new_interval_ms': 400.0})
+        self.assertTrue(sender.format_unstable)
+
+    def test_lock_blocks_copy_recovery_probe(self):
+        sender = Sender('/bin/true', lambda *a: None)
+        sender.sticky_mode = 'matchgop'
+        sender.sticky_since = time.monotonic() - 600
+        sender._last_light_output = 120.0
+        sender.current_candidate = {'codec': 'h264', 'label': 'hd · 720x1280 · H264'}
+        sender.format_unstable = True
+        with patch.dict(os.environ, {'YOUTUBE_SEND_MODE': 'auto',
+                                      'YOUTUBE_COPY_RECOVERY_SECONDS': '60'}):
+            self.assertEqual(sender.send_mode(), 'matchgop')
+
+    def test_operator_forced_copy_is_respected(self):
+        sender = Sender('/bin/true', lambda *a: None)
+        sender.mode_override = 'copy'
+        sender.format_unstable = True
+        sender.current_candidate = {'codec': 'h264', 'label': 'hd · 720x1440 · H264'}
+        with patch.dict(os.environ, {'YOUTUBE_SEND_MODE': 'auto'}):
+            self.assertEqual(sender.send_mode(), 'copy')
+
+
 if __name__ == '__main__':
     unittest.main(argv=[sys.argv[0]], verbosity=2)

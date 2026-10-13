@@ -150,6 +150,7 @@ class Sender:
         self.last_diagnostics=[] # آخر الأوصاف العربية المصنَّفة، تُعرض في اللوحة كما في السجل
         self.last_source_gap=0.0    # صمت المصدر لحظة التفكيك: يفصل جوع المصدر عن رفض الوجهة
         self.last_failure_side=''   # 'source' or 'output'; stderr/backpressure outranks an aged meter
+        self.format_unstable=False  # رأى الجسر فاصل إطارات مفتاحية مضطربًا: لا COPY على هذا المصدر حتى يبرد الترميز
         self.trace_rtmp=False         # One failed startup enables redacted handshake diagnostics.
         self.active_mode=''         # exact FFmpeg mode, safe to expose in operational logs/state
         self.telemetry_key=None     # Append-only diagnostics only; never used for control decisions.
@@ -245,6 +246,11 @@ class Sender:
             fb=self.allow_codec_fallback()
             if fb:return fb
         if mode=='auto':
+            # مصدر رأينا فاصل إطاراته يتأرجح (0.4-4 ث) أو خطه الزمني يقفز: النسخ يمرّر
+            # هذا الاضطراب إلى يوتيوب كما هو (شرطه الرسمي GOP ~2 ث)، والتطبيع يزيل
+            # المتغيّر كله. القفل لجلسة هذا الناشر؛ لا يمس اختيارًا صريحًا من المشغّل.
+            if self.format_unstable:
+                return 'matchgop'
             # Proven H.264 and a stable source: forward it untouched.
             return 'copy' if not self.sticky_mode else self.sticky_mode
         return mode
@@ -271,6 +277,10 @@ class Sender:
         Disable only explicitly with YOUTUBE_COPY_RECOVERY=0.
         """
         if getattr(self,'sticky_operator_locked',False):
+            return False
+        if getattr(self,'format_unstable',False):
+            # GOP/DTS مضطرب موثّق بالجسر: فحص COPY هنا يعيد فتح جرح أغلقه التطبيع.
+            # الاستثناء الوحيد: حاكم البطء يمسح القفل بنفسه قبل طلب الفحص (انظر send).
             return False
         if str(os.getenv('YOUTUBE_COPY_RECOVERY','1')).strip().lower() in ('0','false','off','no'):
             return False
@@ -329,6 +339,10 @@ class Sender:
                 'source_width':details.get('width'),'source_height':details.get('height')})
         if event=='RESOLUTION_CHANGE':
             self.note_format_change(user,details)
+        elif event=='KEYFRAME_CHANGE':
+            # الجسر قاس فاصل الإطارات المفتاحية يتغيّر جوهريًا: مصدر غير مستقر الصيغة.
+            # تُقفل عودة COPY لهذا الناشر ويُطبَّع الخرج — يوتيوب يريد GOP ثابتًا ~2 ث.
+            self.format_unstable=True
     def note_format_change(self,user='system',details=None):
         """A bounded anti-flap policy: copy remains default until real resolution changes recur.
 
@@ -1042,7 +1056,8 @@ class Sender:
                 'writing': False, 'output_failure': False, 'connection_event': False,
                 'ff_last': time.monotonic()}
         self.set(status='الاتصال بيوتيوب', source=candidate['label'], output_seconds=0,
-                 last_output_at=None, stalled=False, last_source_at=sess['last'], source_bytes=0)
+                 last_output_at=None, stalled=False, last_source_at=sess['last'], source_bytes=0,
+                 rtmp_phase='')
         with self.lock:
             self.session = sess
         # Telemetry session boundaries are observational only.  The key is
@@ -1276,6 +1291,8 @@ class Sender:
                     except (TypeError,ValueError):slow_for=30.0
                     if now-float(progress['slow_since'])>=slow_for:
                         sess['governor_switch']='copy_probe'
+                        # ترميز يخنق البث أخطر من GOP مضطرب: الحاكم يملك وحده مسح قفل الصيغة
+                        self.format_unstable=False
                         self.sticky_since=min(float(self.sticky_since or now),now-3600.0)
                         self.log(user,'[GOVERNOR] الترميز أبطأ من الزمن الحقيقي %.0f ث — إنهاء هذا الناشر وفحص COPY بدل استمرار ترميز خاسر'%slow_for)
                         log_event(user,'TRANSCODE_TOO_SLOW',{'mode':self.active_mode,'slow_seconds':round(slow_for,1),

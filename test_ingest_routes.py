@@ -80,6 +80,7 @@ class _FakeSender:
         self._snap={'output_seconds':output,'rtmp_phase':phase,'source_bytes':309046,'send_mode':'copy'}
     def snapshot(self):return dict(self._snap)
     def send_mode(self):return 'copy'
+    def request_sticky(self,*a,**k):return False
 
 class IngestFallbackTests(unittest.TestCase):
     """حادثة 2026-10-14: البديل b.rtmps لا يفتح TLS من المساحة، والتفضيل المحفوظ
@@ -137,10 +138,53 @@ class IngestFallbackTests(unittest.TestCase):
         self.assertFalse(self.mgr._ingest_open_failures.get('alice'))
         self.assertEqual(self.mgr._ingest_preferred['alice'],1)  # مسار الرفض الطبيعي لا الرجوع الفوري
 
-    def test_open_failure_on_primary_is_not_counted(self):
+    def test_open_failure_on_primary_counts_then_rotates_to_backup(self):
+        # التماثل (v2.31): فشل الفتح على الأساسي يُدوَّر إلى الاحتياطي بعد مرتين أيضًا
         self.mgr.destinations['alice']=self.primary
         self.mgr._ingest_preferred['alice']=0
-        self.mgr._note_early_exit('alice',_FakeSender('opening'),11.0)
-        self.assertFalse(self.mgr._ingest_open_failures.get('alice'))
+        s=_FakeSender('opening')
+        self.mgr._note_early_exit('alice',s,11.0)
+        self.assertEqual(self.mgr.destinations['alice'],self.primary)
+        self.assertEqual(self.mgr._ingest_open_failures.get('alice'),1)
+        self.mgr._note_early_exit('alice',s,11.0)
+        self.assertEqual(self.mgr.destinations['alice'],self.backup)
+        self.assertEqual(self.mgr._ingest_preferred['alice'],1)
+        self.assertIn(0,self.mgr._ingest_route_blocked.get('alice') or set())
+
+class PublishDisciplineTests(unittest.TestCase):
+    """انضباط النشر: اتصال أسرع من تحرير مقعد يوتيوب يُرفض فيولّد عاصفة 187.
+    تهدئة 10/15/20 بسقف — عودة سريعة بلا نقر على حافة ترفض."""
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
+        self.mgr=ManagedYouTube('/bin/true',lambda u:None,lambda *a:None,lambda:['alice'],
+                               pathlib.Path(self.tmp.name)/'journal.json')
+        self.mgr.journal.change(lambda d:d.update(channel={'id':'CHANNEL'},streams={'alice':{'id':'STREAM'}}))
+        self.primary='rtmps://a.rtmps.youtube.com/live2/test-ingest-only'
+        self.backup='rtmps://b.rtmps.youtube.com:443/live2/test-ingest-only?backup=1'
+        self.mgr._ingest_routes['alice']={'urls':[self.primary,self.backup], 'channel_id':'CHANNEL','stream_id':'STREAM'}
+        self.mgr.destinations['alice']=self.primary
+        self.mgr._ingest_preferred['alice']=0
+
+    def test_pacing_grows_then_caps_at_twenty(self):
+        s=_FakeSender('accepted',output=5.0)
+        self.mgr._note_early_exit('alice',s,11.0)
+        self.assertEqual(self.mgr.retry['alice'],10.0)
+        self.mgr._note_early_exit('alice',s,11.0)
+        self.assertEqual(self.mgr.retry['alice'],15.0)
+        self.mgr._note_early_exit('alice',s,11.0)
+        self.assertEqual(self.mgr.retry['alice'],20.0)
+        self.mgr._note_early_exit('alice',s,11.0)
+        self.assertEqual(self.mgr.retry['alice'],20.0)  # لا تصاعد 40/80/120 بعد اليوم
+
+    def test_stable_stream_clears_pacing(self):
+        self.mgr._publish_wait['alice']=20.0
+        self.mgr.mark_stream_stable('alice')
+        self.assertNotIn('alice',self.mgr._publish_wait)
+
+    def test_source_side_death_is_not_paced(self):
+        s=_FakeSender('accepted',output=5.0);s.last_failure_side='source'
+        self.mgr._publish_wait['alice']=20.0
+        self.mgr._note_early_exit('alice',s,11.0)
+        self.assertNotIn('alice',self.mgr._publish_wait)  # رجوع المصدر سريع دائمًا
 
 if __name__=='__main__':unittest.main(argv=[sys.argv[0]],verbosity=2)
