@@ -6,7 +6,7 @@ import os, threading, time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-APP_VERSION = 'relay-v2.28-telemetry'
+APP_VERSION = 'relay-v2.29-smart-mode'
 
 
 def env_rtmp_destination():

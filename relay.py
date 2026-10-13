@@ -143,6 +143,8 @@ class Sender:
         self.last_errors=[]      # آخر سطور stderr مصنّفة ومُخفًى منها المفتاح: لماذا أقفلت الوجهة؟
         self.on_stable=None      # مستقبِل المدير: أول ≥25 ث مُسلَّمة = العقاب انتهى
         self.on_sticky=None      # Persist a per-event format fallback before this FFmpeg is restarted.
+        self.on_sticky_clear=None # Persist the verified return to copy (journal must not re-apply transcode).
+        self.sticky_operator_locked=False # An operator-forced transcode is never auto-probed back to copy.
         self.on_sticky_pending=None
         self.pending_sticky=None # (mode, reason) while the bounded encoder slots are occupied.
         self.last_diagnostics=[] # آخر الأوصاف العربية المصنَّفة، تُعرض في اللوحة كما في السجل
@@ -246,31 +248,43 @@ class Sender:
             # Proven H.264 and a stable source: forward it untouched.
             return 'copy' if not self.sticky_mode else self.sticky_mode
         return mode
-    def _may_attempt_copy_recovery(self):
-        """LIGHT→COPY only after a stable light run and a verified H.264 source.
+    @staticmethod
+    def _copy_supported(candidate):
+        """Cheap, local evidence that byte copy is even possible for this source.
 
-        Isolated-handoff harness (SIMULATED): start copy, require bytes>0, then
-        kill light — PASS. Naive sticky-clear on h264 label — the production bug.
+        Supported means positively AVC or HEVC (Enhanced RTMP carries hvc1);
+        an unknown/other codec is never probed blind.  This reads only the
+        candidate's own labels — no network probe is spent on a mode decision.
         """
-        # Default OFF: going COPY again after matchgop sends a new SPS on the same
-        # YouTube event. The mobile app then flashes/freezes until the viewer force-closes
-        # it — measured on Prayer-Time-Bot / On. Opt in with YOUTUBE_COPY_RECOVERY=1.
-        if str(os.getenv('YOUTUBE_COPY_RECOVERY','0')).strip().lower() in ('0','false','off','no',''):
+        cand=candidate or {}
+        text=(str(cand.get('codec') or '')+' '+str(cand.get('label') or '')+' '+
+              str(cand.get('brief') or ''))
+        return Sender.copy_is_safe(text,'')
+
+    def _may_attempt_copy_recovery(self):
+        """LIGHT→COPY probe after a stable light run, for AVC *and* HEVC sources.
+
+        The probe is verified in send(): output that survives the threshold
+        clears the sticky mode everywhere (including the manager journal);
+        a probe that produces nothing re-enters the transcode and counts a
+        failure, so a bad source cannot flap the publisher forever.
+        Disable only explicitly with YOUTUBE_COPY_RECOVERY=0.
+        """
+        if getattr(self,'sticky_operator_locked',False):
             return False
-        if self.copy_recovery_fails>=int(os.getenv('YOUTUBE_COPY_RECOVERY_MAX_FAILS','2')):
+        if str(os.getenv('YOUTUBE_COPY_RECOVERY','1')).strip().lower() in ('0','false','off','no'):
             return False
-        need=max(45.0, float(os.getenv('YOUTUBE_COPY_RECOVERY_SECONDS','90')))
+        try:max_fails=max(0,int(os.getenv('YOUTUBE_COPY_RECOVERY_MAX_FAILS','2')))
+        except (TypeError,ValueError):max_fails=2
+        if self.copy_recovery_fails>=max_fails:
+            return False
+        try:need=max(30.0, float(os.getenv('YOUTUBE_COPY_RECOVERY_SECONDS','60')))
+        except (TypeError,ValueError):need=60.0
         if not self.sticky_since or (time.monotonic()-self.sticky_since)<need:
             return False
         if float(self._last_light_output or 0)<20:
             return False
-        if getattr(self,'_no_copy_recovery', False):
-            return False
-        cand=self.current_candidate or {}
-        blob=(str(cand.get('codec') or '')+' '+str(cand.get('label') or '')+' '+str(cand.get('brief') or '')).lower()
-        if any(k in blob for k in ('hevc','h265','hvc1')):
-            return False
-        return any(k in blob for k in ('h264','avc'))
+        return self._copy_supported(self.current_candidate)
     def request_sticky(self, mode, user, reason):
         """Per-broadcaster: stick LIGHT/matchgop and end this FFmpeg only — not the Space."""
         mode=(mode or 'matchgop').strip().lower()
@@ -559,6 +573,19 @@ class Sender:
                     # A 16x16 startup header is not the player's real canvas. Unknown
                     # dimensions still need a constant output, not a reinitializing scale.
                     self._gop_w,self._gop_h=720,1280
+                # CPU guard: re-encoding a 960x1920 (or larger) picture at full
+                # size is what saturates a cpu-basic Space while the source is
+                # only 720-class in bitrate.  The fallback canvas is capped at
+                # 720p-class; an explicit fixed1080 operator mode is not capped.
+                if str(os.getenv('YOUTUBE_TRANSCODE_CAP','1')).strip().lower() not in ('0','off','false','no'):
+                    try:cap_short=max(144,int(os.getenv('YOUTUBE_TRANSCODE_MAX_SHORT','720')))
+                    except (TypeError,ValueError):cap_short=720
+                    try:cap_long=max(256,int(os.getenv('YOUTUBE_TRANSCODE_MAX_LONG','1280')))
+                    except (TypeError,ValueError):cap_long=1280
+                    w,h=int(self._gop_w),int(self._gop_h)
+                    if min(w,h)>cap_short or max(w,h)>cap_long:
+                        scale=min(cap_short/min(w,h),cap_long/max(w,h))
+                        self._gop_w=max(2,int(w*scale)//2*2);self._gop_h=max(2,int(h*scale)//2*2)
                 vf=self.canvas(self._gop_w,self._gop_h)
                 bitrate=os.getenv('VIDEO_BITRATE','').strip() or '4500k'
             else:
@@ -1003,7 +1030,7 @@ class Sender:
         p = None
         error_reader = None
         done = threading.Event()
-        progress = {'last': time.monotonic(), 'seconds': -1}
+        progress = {'last': time.monotonic(), 'seconds': -1, 'slow_since': None}
         pump = None
         diagnostics = []
         raw_tail = []          # آخر سطور stderr بعد الإخفاء: تُطبع عند الخروج، لا تُخزَّن خامًا
@@ -1132,6 +1159,11 @@ class Sender:
                                 elif name == 'drop_frames': tele_fields['ffmpeg_drop_frames'] = int(value)
                                 elif name == 'speed' and value not in ('', 'N/A'):
                                     tele_fields['ffmpeg_speed'] = float(value.rstrip('x'))
+                                    if tele_fields['ffmpeg_speed'] < 0.90:
+                                        if not progress.get('slow_since'):
+                                            progress['slow_since'] = time.monotonic()
+                                    elif tele_fields['ffmpeg_speed'] >= 0.95:
+                                        progress['slow_since'] = None
                                 elif name == 'progress':
                                     snapshot = dict(tele_fields)
                                     snapshot['output_seconds'] = max(0.0, progress['seconds'])
@@ -1209,16 +1241,48 @@ class Sender:
                         self.log(user,'[RECOVERY] COPY produced no output in %.0fs; staying on %s (fail %d)'%(
                             ran, self.sticky_mode or 'light', self.copy_recovery_fails))
                         raise SourceStalled('COPY recovery produced no output; reverting to light')
-                    if progress['seconds']>=5:
+                    try:verify_seconds=max(5.0,float(os.getenv('YOUTUBE_COPY_RECOVERY_VERIFY_SECONDS','15')))
+                    except (TypeError,ValueError):verify_seconds=15.0
+                    if progress['seconds']>=verify_seconds:
                         self.log(user,'[RECOVERY] COPY output verified (%.1fs); leaving light sticky'%progress['seconds'])
                         self.sticky_mode=None
                         self.sticky_since=0.0
                         self._recovering_copy=False
+                        self.copy_recovery_fails=0
                         try:
                             from ingest import hub
                             hub.release_light(user)
                         except Exception:
                             pass
+                        # The journal copy of the mode is the one that used to
+                        # resurrect the transcode on every later FFmpeg.  A
+                        # verified probe must clear it there too.
+                        cb=getattr(self,'on_sticky_clear',None)
+                        if cb:
+                            try:cb(user)
+                            except Exception as e:self.log(user,'[RECOVERY] could not clear persisted mode: '+str(e)[:80])
+                        log_event(user,'COPY_RECOVERY',{'mode':'copy','verified_seconds':round(progress['seconds'],1)})
+                        telemetry_event(tele_key,user,'COPY_RECOVERY',{'verified_seconds':round(progress['seconds'],1)})
+                # Governor: a transcode that cannot keep real time is the
+                # bottleneck itself (measured: HEVC 960x1920 in matchgop on
+                # cpu-basic -> CPU saturation -> YouTube starved).  End this
+                # publisher and let the next one probe byte copy instead of
+                # burning the whole event behind a falling-behind encoder.
+                if (self.active_mode not in ('','copy') and progress.get('slow_since')
+                        and progress['seconds'] >= 20 and not sess.get('governor_switch')
+                        and not getattr(self,'sticky_operator_locked',False)
+                        and self._copy_supported(self.current_candidate)):
+                    try:slow_for=max(10.0,float(os.getenv('YOUTUBE_TRANSCODE_SLOW_SECONDS','30')))
+                    except (TypeError,ValueError):slow_for=30.0
+                    if now-float(progress['slow_since'])>=slow_for:
+                        sess['governor_switch']='copy_probe'
+                        self.sticky_since=min(float(self.sticky_since or now),now-3600.0)
+                        self.log(user,'[GOVERNOR] الترميز أبطأ من الزمن الحقيقي %.0f ث — إنهاء هذا الناشر وفحص COPY بدل استمرار ترميز خاسر'%slow_for)
+                        log_event(user,'TRANSCODE_TOO_SLOW',{'mode':self.active_mode,'slow_seconds':round(slow_for,1),
+                                                              'output_seconds':round(progress['seconds'],1)})
+                        telemetry_event(tele_key,user,'TRANSCODE_TOO_SLOW',{'mode':self.active_mode,
+                            'slow_seconds':round(slow_for,1),'output_seconds':round(progress['seconds'],1)})
+                        break
                 if (stall_limit and now - _fresh > 3 and not recent_attach and not tried_reattach
                         and not sess.get('force_stop')
                         and not sess.get('swapping')

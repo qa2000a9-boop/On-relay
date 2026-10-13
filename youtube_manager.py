@@ -855,6 +855,28 @@ class ManagedYouTube:
         key=self._event_key_for_user(user)
         if key:self.event_update(key,sender_pending_mode=mode,sender_pending_reason=reason)
 
+    def _clear_sender_mode(self,user):
+        """A verified copy probe ended the transcode: forget it everywhere.
+
+        Without this, the journal's per-event sender_mode re-applied matchgop
+        to every later FFmpeg of the event, so one health-triggered transcode
+        burned CPU until the broadcast ended.  An operator-forced mode is a
+        deliberate lock and is never cleared by a probe.
+        """
+        user=str(user or '')
+        if not user:return
+        if self.forced_mode(user):return
+        self._sender_sticky.pop(user,None)
+        self._sender_pending.pop(user,None)
+        self._sender_gop.pop(user,None)
+        key=self._event_key_for_user(user)
+        if key:
+            self.event_update(key,sender_mode='',sender_pending_mode='',sender_pending_reason='',
+                              sender_canvas_width=0,sender_canvas_height=0)
+        try:hub.release_light(user)
+        except Exception:pass
+        self.log(user,'[RECOVERY] عودة موثّقة إلى COPY — نُسي وضع الترميز لهذا الحدث')
+
     def start_sender(self,key):
         # عقاب الوتيرة يجب أن يصمد أمام نقرات tick(): أي أن إعادة الاتصال المؤجّلة بسبب رفض
         # الوجهة (187) لا تُبطلها دورة رصد جاءت بعد 15 ث. بدون هذا القفل يبقى التأجيل شكليًا
@@ -931,6 +953,7 @@ class ManagedYouTube:
         u=ev['username']
         sender.on_sticky=self._remember_sender_mode
         sender.on_sticky_pending=self._remember_pending_sender_mode
+        sender.on_sticky_clear=self._clear_sender_mode
         forced=self.forced_mode(u)
         saved_mode=str(ev.get('sender_mode') or self._sender_sticky.get(u) or '')
         pending=self._sender_pending.get(u)
@@ -968,7 +991,9 @@ class ManagedYouTube:
             self._sender_sticky[u]=saved_mode
             sender.sticky_mode=saved_mode
             sender.sticky_since=time.monotonic()
-            sender._no_copy_recovery=True
+            # Only an operator-forced mode is locked against copy probes; a
+            # health/format-triggered sticky must be able to earn its way back.
+            sender.sticky_operator_locked=bool(forced)
             gw,gh=self._sender_gop.get(u,(ev.get('sender_canvas_width',0),ev.get('sender_canvas_height',0)))
             sender._gop_w,sender._gop_h=int(gw or 0),int(gh or 0)
         elif pending_mode and not use_pending and not explicit_mode:
@@ -2102,20 +2127,42 @@ class ManagedYouTube:
         self.event_update(key,youtube_health=status,youtube_issues=text,last_issues=text)
         if text and text!=prev:
             self.log(user,'يوتيوب يشخّص البث: '+text)
-        # Copy that YouTube cannot play (noData / open GOP / long GOP) → same-size closed GOP.
+        # Mode governor: transcoding is prescribed only for faults it can
+        # actually repair.  GOP/codec/resolution faults and a noData that
+        # persists while source bytes demonstrably flow are format faults.
+        # videoIngestionStarved on its own is *data hunger* — re-encoding a
+        # starved source cannot invent data and, measured live, it saturated
+        # the CPU and made the starvation worse.  The one starved exception
+        # is a copy whose declared picture is far larger than its declared
+        # bitrate can feed (a 1440-class signal at 720-class bitrate): a
+        # capped constant canvas repairs exactly that mismatch.
         # Per-sender only; does not restart the Space or other publishers.
         blob=(text+' '+status).lower()
         gop_bad=any(k in blob for k in ('gopsizelong','gopsizeover','opengop'))
+        format_bad=gop_bad or any(k in blob for k in (
+            'videocodec','videodecoder','videoresolution','resolutionunsupported',
+            'codecunsupported','unsupportedcodec','unsupportedresolution'))
         nodata=status.lower()=='nodata'
         starved=any(k in blob for k in ('videoingestionstarved','videooutputlow','videobitratelow'))
         entry=self.senders.get(key)
         sender=entry['sender'] if entry and entry.get('thread') and entry['thread'].is_alive() else None
-        if sender and (gop_bad or nodata or starved):
+        if sender and (format_bad or nodata or starved):
             snap=sender.snapshot() or {}
             out=float(snap.get('output_seconds') or 0)
             mode=(snap.get('send_mode') or sender.send_mode() or '')
             if out>=20 and mode in ('','auto','copy') and not sender.sticky_mode:
-                sender.request_sticky('matchgop', user, 'YouTube %s (out=%.0fs copy not ingesting for viewers)'%(status or text[:40], out))
+                source_flowing=float(snap.get('source_bytes') or 0)>0
+                oversized_copy=False
+                if starved and not format_bad:
+                    cand=getattr(sender,'current_candidate',None) or {}
+                    try:
+                        w=int(cand.get('width') or 0);h=int(cand.get('height') or 0)
+                        rate=float(cand.get('bitrate') or 0)
+                    except (TypeError,ValueError):
+                        w=h=0;rate=0.0
+                    oversized_copy=bool(w and h and max(w,h)>=1440 and 0<rate<3000)
+                if format_bad or (nodata and source_flowing) or oversized_copy:
+                    sender.request_sticky('matchgop', user, 'YouTube %s (out=%.0fs copy not ingesting for viewers)'%(status or text[:40], out))
     def run_manager(self):
         checked=False
         last_tick=0.0
