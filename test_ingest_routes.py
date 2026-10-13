@@ -73,4 +73,74 @@ class DiagnosticTests(unittest.TestCase):
             local=s.command('out.flv',{'codec':'h264'})
             self.assertEqual(local[local.index('-loglevel')+1],'info')
 
+class _FakeSender:
+    """أصغر مرسل يراه _note_early_exit: فشل خرج لم يفتح الاتصال أصلًا."""
+    def __init__(self,phase='opening',output=0.0):
+        self.last_exit_code=187;self.last_failure_side='output';self.last_source_gap=0.0
+        self._snap={'output_seconds':output,'rtmp_phase':phase,'source_bytes':309046,'send_mode':'copy'}
+    def snapshot(self):return dict(self._snap)
+    def send_mode(self):return 'copy'
+
+class IngestFallbackTests(unittest.TestCase):
+    """حادثة 2026-10-14: البديل b.rtmps لا يفتح TLS من المساحة، والتفضيل المحفوظ
+    كان يُعيد تثبيته في كل تجديد فلا يبدأ الحدث أبدًا. الرجوع للأساسي بعد فتحين فاشلين."""
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
+        self.mgr=ManagedYouTube('/bin/true',lambda u:None,lambda *a:None,lambda:['alice'],
+                               pathlib.Path(self.tmp.name)/'journal.json')
+        self.mgr.journal.change(lambda d:d.update(channel={'id':'CHANNEL'},streams={'alice':{'id':'STREAM'}}))
+        self.primary='rtmps://a.rtmps.youtube.com/live2/test-ingest-only'
+        self.backup='rtmps://b.rtmps.youtube.com:443/live2/test-ingest-only?backup=1'
+        self.mgr._ingest_routes['alice']={'urls':[self.primary,self.backup], 'channel_id':'CHANNEL','stream_id':'STREAM'}
+        self.mgr.destinations['alice']=self.backup
+        self.mgr._ingest_preferred['alice']=1
+
+    def test_never_opened_classification(self):
+        self.assertTrue(ManagedYouTube._never_opened(_FakeSender('opening')))
+        self.assertTrue(ManagedYouTube._never_opened(_FakeSender('handshake')))
+        self.assertTrue(ManagedYouTube._never_opened(_FakeSender('')))
+        self.assertFalse(ManagedYouTube._never_opened(_FakeSender('publish')))   # رفض نشر لا فشل فتح
+        self.assertFalse(ManagedYouTube._never_opened(_FakeSender('accepted')))
+        self.assertFalse(ManagedYouTube._never_opened(_FakeSender('opening',output=3.0)))  # وصل خرج فعلًا
+
+    def test_second_open_failure_falls_back_to_primary_and_blocks_backup(self):
+        s=_FakeSender()
+        self.mgr._note_early_exit('alice',s,11.0)
+        self.assertEqual(self.mgr.destinations['alice'],self.backup)  # فرصة فتح ثانية أولًا
+        self.assertEqual(self.mgr._ingest_open_failures.get('alice'),1)
+        self.mgr.hammer['alice']=3  # عقوبة متراكمة على البديل الميت يجب أن تذهب معه
+        self.mgr._note_early_exit('alice',s,11.0)
+        self.assertEqual(self.mgr.destinations['alice'],self.primary)
+        self.assertEqual(self.mgr._ingest_preferred['alice'],0)
+        self.assertIn(1,self.mgr._ingest_route_blocked.get('alice') or set())
+        self.assertNotIn('alice',self.mgr.hammer)
+        self.assertNotIn('alice',self.mgr._ingest_open_failures)
+
+    def test_blocked_backup_is_not_switched_back_to(self):
+        s=_FakeSender()
+        self.mgr._note_early_exit('alice',s,11.0)
+        self.mgr._note_early_exit('alice',s,11.0)
+        self.assertFalse(self.mgr.switch_ingest_route('alice'))
+        self.assertEqual(self.mgr.destinations['alice'],self.primary)
+
+    def test_stable_stream_forgives_blocked_route(self):
+        s=_FakeSender()
+        self.mgr._note_early_exit('alice',s,11.0)
+        self.mgr._note_early_exit('alice',s,11.0)
+        self.assertIn(1,self.mgr._ingest_route_blocked.get('alice') or set())
+        self.mgr.mark_stream_stable('alice')
+        self.assertFalse(self.mgr._ingest_route_blocked.get('alice'))
+        self.assertTrue(self.mgr.switch_ingest_route('alice'))  # يُجرَّب من جديد في حادثة قادمة
+
+    def test_publish_rejection_on_backup_is_not_counted_as_open_failure(self):
+        self.mgr._note_early_exit('alice',_FakeSender('publish'),11.0)
+        self.assertFalse(self.mgr._ingest_open_failures.get('alice'))
+        self.assertEqual(self.mgr._ingest_preferred['alice'],1)  # مسار الرفض الطبيعي لا الرجوع الفوري
+
+    def test_open_failure_on_primary_is_not_counted(self):
+        self.mgr.destinations['alice']=self.primary
+        self.mgr._ingest_preferred['alice']=0
+        self.mgr._note_early_exit('alice',_FakeSender('opening'),11.0)
+        self.assertFalse(self.mgr._ingest_open_failures.get('alice'))
+
 if __name__=='__main__':unittest.main(argv=[sys.argv[0]],verbosity=2)

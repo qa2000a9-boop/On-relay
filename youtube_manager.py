@@ -33,6 +33,8 @@ class ManagedYouTube:
         self.senders={}      # session_key -> {'thread','stop','sender'}
         self.destinations={} # username -> rtmps url (in-memory only, never persisted)
         self._ingest_routes={};self._ingest_preferred={}
+        self._ingest_open_failures={} # username -> مرات متتالية لم يُفتح فيها الاتصال على المسار الحالي
+        self._ingest_route_blocked={} # username -> فهارس مسارات لم تفتح أصلًا؛ لا تُعاد تجربتها حتى يثبت مسار
         self.scan=max(8,int(os.getenv('YOUTUBE_SCAN_SECONDS') or os.getenv('CHECK_INTERVAL','20')))
         self.end_grace=max(15,int(os.getenv('YOUTUBE_END_GRACE','40')))
         self._unstable={}
@@ -535,11 +537,45 @@ class ManagedYouTube:
         choices=routes.get('urls') or []
         if len(choices)<2:return False
         current=self.destinations.get(user)
-        alt=next((u for u in choices if u!=current),None)
+        blocked=self._ingest_route_blocked.get(user) or set()
+        alt=next((u for i,u in enumerate(choices) if u!=current and i not in blocked),None)
         if not alt:return False
         self._ingest_preferred[user]=choices.index(alt)
         self.destinations[user]=alt
+        self._ingest_open_failures.pop(user,None) # مسار جديد: عدّاد فتح جديد
         self.log(user,'[RECOVERY] تجربة مستقبل RTMPS البديل من يوتيوب بنفس المصدر والحدث؛ بلا إنشاء مفتاح جديد')
+        return True
+
+    @staticmethod
+    def _never_opened(sender):
+        """الاتصال لم يُفتح أصلًا: لا ثانية خرج واحدة ولم نبلغ حتى أمر النشر.
+        هذا فشل وصول إلى العنوان (TLS/شبكة) لا رفض نشر — علاجه الرجوع عن العنوان
+        لا إعادة قراءة المفتاح ولا تغيير الترميز."""
+        try:snap=sender.snapshot() or {}
+        except Exception:snap={}
+        if float(snap.get('output_seconds') or 0)>0:return False
+        return str(snap.get('rtmp_phase') or '') in ('','opening','handshake')
+
+    def fallback_ingest_route(self,user):
+        """المسار غير الأساسي لم يفتح الاتصال أصلًا مرتين متتاليتين: أُغلق هذا المسار
+        حتى يثبت مسار آخر، ورجع التفضيل إلى الأساسي بنفس المفتاح والحدث. بلا هذا كان
+        ensure_stream يُعيد تثبيت العنوان البديل غير القابل للوصول في كل تجديد فتموت
+        كل محاولة قبل أول إطار (حادثة 2026-10-14: بث حيّ لم يبدأ على يوتيوب أبدًا)."""
+        routes=self._ingest_routes.get(user) or {}
+        d=self.journal.read()
+        if (routes.get('channel_id')!=(d.get('channel') or {}).get('id') or
+                routes.get('stream_id')!=(d.get('streams',{}).get(user) or {}).get('id')):
+            return False  # نفس حارس ملكية switch_ingest_route
+        choices=routes.get('urls') or []
+        if len(choices)<2:return False
+        pref=int(self._ingest_preferred.get(user,0) or 0)
+        if pref<=0 or pref>=len(choices):return False
+        self._ingest_route_blocked.setdefault(user,set()).add(pref)
+        self._ingest_preferred[user]=0
+        self.destinations[user]=choices[0]
+        self._ingest_open_failures.pop(user,None)
+        self.log(user,'[RECOVERY] مستقبل RTMPS البديل لم يفتح الاتصال أصلًا مرتين (لا إطار واحد مُرسل)؛ '
+                      'أُغلق هذا المسار حتى يثبت مسار، ورجعنا إلى المستقبل الأساسي بنفس المفتاح والحدث')
         return True
 
     def ensure_stream(self,user):
@@ -805,7 +841,7 @@ class ManagedYouTube:
                 store.clear();cleared.append(name)
         if self.destinations:
             self.destinations.clear();cleared.append('destinations')
-        self._ingest_routes.clear();self._ingest_preferred.clear()
+        self._ingest_routes.clear();self._ingest_preferred.clear();self._ingest_open_failures.clear();self._ingest_route_blocked.clear()
         try:
             for user in list(hub.light_reservations):
                 hub.release_light(user)
@@ -1231,6 +1267,9 @@ class ManagedYouTube:
         # 25 ث مُسلَّمة تُثبت أن المسار الحالي يكفي: يُلغى تناوب النقل الذي فرضه الجوع
         self.starve.pop(user, None)
         self._skip_hold.discard(user)
+        # مسار أثبت نفسه: تُنسى إخفاقات الفتح وحظر المسارات (قد يتعافى البديل لاحقًا)
+        self._ingest_open_failures.pop(user, None)
+        self._ingest_route_blocked.pop(user, None)
         cleared = 0
         for k in list(self.retry_at):
             if self.journal.read()['events'].get(k, {}).get('username') == user:
@@ -1272,6 +1311,26 @@ class ManagedYouTube:
                          % (gap, code, '؛ أُلغي تأجيل سابق' if was is not None else ''))
             self.retry[user] = self.retry_min
             return
+        if output_side and int(self._ingest_preferred.get(user,0) or 0)>0 and self._never_opened(sender):
+            # مسار بديل لم يفتح الاتصال أصلًا (TLS/وصول، لا إطار واحد): عقوبات «الوجهة
+            # أغلقت بعد بدء النشر» لا تنطبق — العنوان غير قابل للوصول من هنا. محاولة فتح
+            # ثانية فورية، ثم رجوع قسري إلى الأساسي بلا بقايا تأجيل تراكمت على البديل.
+            opens=int(self._ingest_open_failures.get(user,0) or 0)+1
+            self._ingest_open_failures[user]=opens
+            if opens>=2 and self.fallback_ingest_route(user):
+                self.hammer.pop(user,None)
+                for k,ev in self.journal.read()['events'].items():
+                    if ev.get('username')==user:
+                        self.retry_at.pop(k,None)
+                        if str(ev.get('note') or '').startswith('إعادة الاتصال مؤجّلة'):
+                            self.event_note(k,'')
+                self.retry[user]=self.retry_min
+                return
+            if opens==1:
+                self.retry[user]=self.retry_min
+                self.log(user,'[WATCHDOG] مستقبل RTMPS البديل لم يفتح الاتصال أصلًا (لا إطار مُرسل)؛ محاولة فتح ثانية فورية قبل الحكم على المسار')
+                return
+            # تعذّر الرجوع (تغيّرت الملكية؟): يكمل مسار العقوبات الطبيعي أدناه
         if lasted >= 25:
             # نفس الدالة التي يستدعيها المرسل وهو يعمل: نسخة واحدة من التعافي لا نسختان.
             # A confirmed output failure still becomes attempt #1 after clearing old history;
