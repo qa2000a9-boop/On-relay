@@ -6,7 +6,7 @@ import os, threading, time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-APP_VERSION = 'relay-v2.31-publish-discipline'
+APP_VERSION = 'relay-v2.32-gap-filler'
 
 
 def env_rtmp_destination():

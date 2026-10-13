@@ -78,6 +78,7 @@ class FLVBridge:
         self.ts_bias_pending=False
         self._video_samples=deque();self._bitrate_kbps=None;self._bitrate_check_ts=None
         self._last_keyframe_ts=None;self._keyframe_interval=None;self._keyframe_event_ts=None
+        self._last_keyframe_tag=None  # آخر وسم إطار مفتاحي مُرسل كاملًا: مادة حشو الفجوات
     def _event(self,event,details):
         try:self.event_logger(self.user,event,details)
         except Exception:pass
@@ -118,6 +119,19 @@ class FLVBridge:
         self.ts_bias_pending=self.last_out_ts is not None
         self._event('RECONNECT',{'scope':'tiktok_http','outbound_rtmp_reused':True,
                                  'last_output_dts_ms':self.last_out_ts})
+    def freeze_bytes(self,step_ms=2000):
+        """وسم الإطار المفتاحي الأخير مكرّرًا بطابع زمني متقدّم: صورة مجمّدة صحيحة
+        التشكيل تُبقي الخطّ الزمني (ووصلة يوتيوب) حيًّا أثناء صمت المصدر، بدل صمتٍ
+        تقفل بعده حافة يوتيوب النشر (~14-20 ث موثّق). أول وسم حقيقي بعد الحشو يأخذ
+        انحيازًا ثابتًا من آخر زمن مُرسل — نفس خياطة reconnect() تمامًا."""
+        if self._last_keyframe_tag is None or self.last_out_ts is None:return None
+        new_ts=int(self.last_out_ts)+max(40,int(step_ms))
+        header=bytearray(self._last_keyframe_tag[:11])
+        _set_tag_ts(header,new_ts)
+        self.last_out_ts=new_ts
+        self.ts_bias_pending=True
+        return bytes(header)+self._last_keyframe_tag[11:]
+
     def feed(self,chunk):
         self.buffer.extend(chunk);output=bytearray()
         if not self.header_done:
@@ -193,13 +207,17 @@ class FLVBridge:
             # Equal DTS across audio/video (or config/frame) is valid and must not be rewritten.
             # Only reconnect() adds one constant bias; last_out_ts tracks the emitted maximum.
             self.last_out_ts=out_ts if self.last_out_ts is None else max(self.last_out_ts,out_ts)
+            is_keyframe=False
             if kind==9 and body:
                 enhanced=bool(body[0]&0x80);packet=(body[0]&15) if enhanced else (body[1] if len(body)>1 else -1)
                 codec_id=body[0]&15
                 coded=(enhanced and packet in (1,3)) or (not enhanced and codec_id==7 and packet==1)
-                if coded:self._observe_frame(out_ts,len(body),((body[0]>>4)&7)==1)
+                is_keyframe=coded and ((body[0]>>4)&7)==1
+                if coded:self._observe_frame(out_ts,len(body),is_keyframe)
             header[1:4]=len(body).to_bytes(3,'big')
-            output.extend(header);output.extend(body);output.extend((11+len(body)).to_bytes(4,'big'))
+            tag_bytes=bytes(header)+body+(11+len(body)).to_bytes(4,'big')
+            if is_keyframe:self._last_keyframe_tag=tag_bytes
+            output.extend(tag_bytes)
             offset+=total
         if offset:del self.buffer[:offset]
         if len(self.buffer)>17*1024*1024:raise ValueError('FLV packet buffer exceeds limit')

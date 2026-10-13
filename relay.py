@@ -768,6 +768,8 @@ class Sender:
         القراءة هنا هي مصدر الحقيقة: `poll()` الخاص بـ FFmpeg يبقى ناجحًا وهو جالس ينتظر
         stdin، ويوتيوب يبقى مستقبِلًا على آخر ما وصل — لذا يُقاس تدفق البيانات لا حالة العملية.
         """
+        sess.setdefault('stdin_lock', threading.Lock())
+        sess.setdefault('filling', False); sess.setdefault('filling_at', 0.0)
         it = response.iter_content(None).__iter__()
         deadline = time.monotonic() + sess['max_seconds']
         chunk_wait = min(read_timeout, max(1.0, self._stall_seconds() / 3.0)) if self._stall_seconds() else read_timeout
@@ -831,15 +833,16 @@ class Sender:
                     continue
                 sess['writing'] = True
                 try:
-                    if stall_limit:
-                        self._write_deadline(p.stdin, buf, sess['last'] + stall_limit)
-                    else:
-                        view = memoryview(buf)
-                        while view and not stop.is_set() and not sess['force_stop']:
-                            n = p.stdin.write(view)
-                            if not n:
-                                raise BrokenPipeError()
-                            view = view[n:]
+                    with sess['stdin_lock']:
+                        if stall_limit:
+                            self._write_deadline(p.stdin, buf, sess['last'] + stall_limit)
+                        else:
+                            view = memoryview(buf)
+                            while view and not stop.is_set() and not sess['force_stop']:
+                                n = p.stdin.write(view)
+                                if not n:
+                                    raise BrokenPipeError()
+                                view = view[n:]
                 finally:
                     sess['writing'] = False
             except SourceStalled as e:
@@ -1054,7 +1057,8 @@ class Sender:
                 'force_stop': False, 'timeouts': 0, 'orphan': False, 'stable_notified': False, 'max_seconds': max_seconds,
                 'stall_reason': '', 'spawned': False, 'spawn_error': '',
                 'writing': False, 'output_failure': False, 'connection_event': False,
-                'ff_last': time.monotonic()}
+                'ff_last': time.monotonic(),
+                'stdin_lock': threading.Lock(), 'filling': False, 'filling_at': 0.0}
         self.set(status='الاتصال بيوتيوب', source=candidate['label'], output_seconds=0,
                  last_output_at=None, stalled=False, last_source_at=sess['last'], source_bytes=0,
                  rtmp_phase='')
@@ -1218,6 +1222,64 @@ class Sender:
                                         args=(response, p, bridge, stop, sess, read_timeout, retries, sess['pump_cancel']),
                                         daemon=True)
                 pump.start()
+            # ---- حشو الفجوات: صورة مجمّدة بدل صمتٍ تقفل بعده حافة يوتيوب النشر ----
+            # صمت المصدر 13-30 ث كان يقتل جلسة سليمة ثم نصطدم بإعادة نشر مرفوضة.
+            # الحشو يُبقي الخطّ الزمني والوصلة حيّين حتى يعود المصدر فيُخاط في نفس
+            # الاتصال (انحياز الجسر)، بسقف زمني بعده يتصرّف الحارس كصمت مصدر عادي.
+            fill_state={'started':None,'emitted':0,'last_emit':0.0}
+            try:fill_after=max(0.5,float(os.getenv('YOUTUBE_FILL_AFTER_SECONDS','2')))
+            except (TypeError,ValueError):fill_after=2.0
+            try:fill_max=max(0.0,float(os.getenv('YOUTUBE_FILL_MAX_SECONDS','90')))
+            except (TypeError,ValueError):fill_max=90.0
+            try:fill_step=max(250,int(os.getenv('YOUTUBE_FILL_STEP_MS','2000')))
+            except (TypeError,ValueError):fill_step=2000
+            def fill_loop():
+                try:
+                    while not stop.is_set():
+                        time.sleep(0.5)
+                        if p is None or p.poll() is not None or p.stdin is None or sess.get('force_stop'):
+                            return
+                        now_f=time.monotonic()
+                        silent_for=now_f-float(sess.get('last') or now_f)
+                        if silent_for<fill_after:
+                            if fill_state['started'] is not None:
+                                filled_for=now_f-fill_state['started']
+                                self.log(user,'[FILL] عاد المصدر بعد %.0f ث حشو (%d إطارًا مجمّدًا)؛ الاستئناف في نفس اتصال يوتيوب بلا إعادة نشر'%(filled_for,fill_state['emitted']))
+                                log_event(user,'GAP_FILL_END',{'filled_seconds':round(filled_for,1),'frames':fill_state['emitted']})
+                                telemetry_event(tele_key,user,'GAP_FILL_END',{'filled_seconds':round(filled_for,1),'frames':fill_state['emitted']})
+                                fill_state['started']=None;fill_state['emitted']=0
+                            sess['filling']=False
+                            continue
+                        if not fill_max or bridge._last_keyframe_tag is None:
+                            sess['filling']=False;continue
+                        if fill_state['started'] is None:
+                            fill_state['started']=now_f;fill_state['last_emit']=0.0
+                            self.log(user,'[FILL] صمت المصدر %.0f ث؛ حشو بإطار مجمّد حتى لا يرى يوتيوب فجوة (سقف %.0f ث)'%(silent_for,fill_max))
+                            log_event(user,'GAP_FILL_START',{'silent_seconds':round(silent_for,1),'cap_seconds':fill_max})
+                            telemetry_event(tele_key,user,'GAP_FILL_START',{'silent_seconds':round(silent_for,1),'cap_seconds':fill_max})
+                        if now_f-fill_state['started']>fill_max:
+                            sess['filling']=False;continue
+                        sess['filling']=True;sess['filling_at']=now_f
+                        if now_f-fill_state['last_emit']<fill_step/1000.0*0.95:continue
+                        data=bridge.freeze_bytes(fill_step)
+                        if not data:continue
+                        try:
+                            with sess['stdin_lock']:
+                                if time.monotonic()-float(sess.get('last') or 0)<fill_after:continue
+                                view=memoryview(data)
+                                while view:
+                                    n=p.stdin.write(view)
+                                    if not n:raise BrokenPipeError()
+                                    view=view[n:]
+                        except (BrokenPipeError,OSError,ValueError):
+                            return
+                        fill_state['emitted']+=1;fill_state['last_emit']=time.monotonic()
+                except Exception:
+                    sess['filling']=False
+                    return
+            filler=None
+            if response is not None:
+                filler=threading.Thread(target=fill_loop,daemon=True);filler.start()
             # ---- الحارس: لا تعتمد على poll() ولا على رمز الخروج ----
             stall_limit = self._stall_seconds()
             progress_limit = max(30.0, float(os.getenv('YOUTUBE_PROGRESS_STALL_SECONDS', '60')))
@@ -1313,6 +1375,7 @@ class Sender:
                         continue
                 if (stall_limit and now - _fresh > stall_limit and
                         (not recent_attach or sess.get('output_failure') or sess.get('writing')) and
+                        not (sess.get('filling') and now-float(sess.get('filling_at') or 0)<10) and
                         (not sess.get('swapping') or swap_for > stall_limit)):
                     # A full stdin pipe proves the source delivered a chunk but FFmpeg stopped
                     # consuming it. Reopening TikTok cannot repair a blocked RTMPS output.
@@ -1442,6 +1505,8 @@ class Sender:
                 # مهلة قصيرة عمدًا: الخيط قد يكون محبوسًا في next() على مقبس مُغلق؛ لا معنى
                 # لتعليق الإشراف كله لأجله — FFmpeg أُقرِت والطرف القارئ أُغلق.
                 pump.join(timeout=float(os.getenv('YOUTUBE_PUMP_JOIN_SECONDS', '2')))
+            if filler:
+                filler.join(timeout=1)
                 if pump.is_alive():
                     sess['orphan'] = True
                     self.log(user, '[CLEANUP] ⚠ خيط القراءة ما زال يعمل؛ سيُترك كـ daemon ويُعاد الرصد')

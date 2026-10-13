@@ -219,5 +219,26 @@ if ff and pathlib.Path(ff).is_file():
 else:
     print('SKIP  FFmpeg decoder-record remux checks (ffmpeg unavailable)')
 
+# --- Gap filler: frozen keyframes keep the timeline (and YouTube leg) alive ---
+b2=FLVBridge(user='alice',event_logger=lambda *a:None)
+check('no filler before any keyframe was emitted',b2.freeze_bytes() is None)
+src=flv(tag(9,1000,seq('avc1',AVC_A)),tag(9,1000,coded('avc1',VIDEO_A,frame=1)),
+        tag(9,1040,coded('avc1',VIDEO_H,frame=2)),tag(8,1040,b'\xaf\x01\x11\x22'))
+out2=b2.feed(src)
+f1=b2.freeze_bytes();f2=b2.freeze_bytes()
+ftags=parse(b'FLV\x01\x05\x00\x00\x00\x09\x00\x00\x00\x00'+f1+f2)
+check('filler repeats the last keyframe body untouched',
+      [t[2] for t in ftags]==[coded('avc1',VIDEO_A,frame=1)]*2, str(ftags))
+check('filler timestamps advance monotonically by the step',
+      [t[1] for t in ftags]==[3040,5040], str([t[1] for t in ftags]))
+# Real source resumes after filling on the same connection: output must continue
+# from the filler-advanced clock, never backwards into a corrupted timeline.
+resumed=b2.feed(tag(9,1080,coded('avc1',VIDEO_H,frame=2)))
+rtags=parse(b'FLV\x01\x05\x00\x00\x00\x09\x00\x00\x00\x00'+resumed)
+check('resumed source is spliced after the filler clock',
+      rtags and rtags[0][1]>=5040, str(rtags))
+check('filler does not rewrite the resumed frame body',
+      rtags and rtags[0][2]==coded('avc1',VIDEO_H,frame=2))
+
 print('\n%d passed, %d failed'%(passed,failed))
 sys.exit(1 if failed else 0)
