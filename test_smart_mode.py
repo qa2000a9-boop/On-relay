@@ -278,6 +278,18 @@ class WriteDeadlineTests(unittest.TestCase):
         self.assertEqual(Sender._deadline_base(
             {'last': 100.0, 'ff_last': 120.0, 'fill_emit_at': 150.0, 'filling': True}), 150.0)
 
+    def test_recent_fill_seam_still_credits_last_swallow(self):
+        now = time.monotonic()
+        sess = {'last': now - 30, 'ff_last': now - 25,
+                'fill_emit_at': now - 5, 'filling': False}
+        self.assertEqual(Sender._deadline_base(sess), now - 5)
+
+    def test_stale_fill_seam_gets_no_credit(self):
+        now = time.monotonic()
+        sess = {'last': now - 30, 'ff_last': now - 40,
+                'fill_emit_at': now - 60, 'filling': False}
+        self.assertEqual(Sender._deadline_base(sess), now - 30)
+
     def test_fill_credit_does_not_apply_while_swapping(self):
         self.assertEqual(Sender._deadline_base(
             {'last': 100.0, 'ff_last': 90.0, 'fill_emit_at': 150.0, 'swapping': True}), 100.0)
