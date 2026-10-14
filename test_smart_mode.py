@@ -12,6 +12,7 @@ import os
 import pathlib
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -168,6 +169,42 @@ class ManagerClearTests(unittest.TestCase):
         self.assertEqual(ev['sender_mode'], '')
         self.assertNotIn('alice', manager._sender_sticky)
         self.assertNotIn('alice', manager._sender_gop)
+
+
+class _BlockedStdin:
+    """أنبوب لا يقبل شيئًا أبدًا (FFmpeg لا يبتلع)."""
+    def __init__(self):
+        self.r, self.w = os.pipe()
+    def fileno(self): return self.w
+    def write(self, view): return 0
+    def close(self):
+        os.close(self.r); os.close(self.w)
+
+
+class WriteDeadlineRenewalTests(unittest.TestCase):
+    """أثناء حشوٍ نشط تتجدّد مهلة الكتابة بدل قتل جلسة يطحن مُرمّزها خياطة؛
+    بلا حشو تموت فورًا كالسابق."""
+
+    def test_blocked_write_raises_at_once_without_fill(self):
+        stdin = _BlockedStdin(); self.addCleanup(stdin.close)
+        started = time.monotonic()
+        with self.assertRaises(Exception):
+            Sender._write_deadline(stdin, b'x' * 64, started - 1.0, {'filling': False})
+        self.assertLess(time.monotonic() - started, 1.5)
+
+    def test_blocked_write_renews_while_filling_then_raises(self):
+        stdin = _BlockedStdin(); self.addCleanup(stdin.close)
+        sess = {'filling': True}
+        timer = threading.Timer(1.2, lambda: sess.update(filling=False))
+        started = time.monotonic(); timer.start()
+        try:
+            with self.assertRaises(Exception):
+                Sender._write_deadline(stdin, b'x' * 64, started - 1.0, sess)
+        finally:
+            timer.cancel()
+        elapsed = time.monotonic() - started
+        self.assertGreater(elapsed, 1.8)   # تجدّدت مرة على الأقل بدل الموت الفوري
+        self.assertLess(elapsed, 8.0)
 
 
 class FormatLockTests(unittest.TestCase):

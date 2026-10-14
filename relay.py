@@ -736,7 +736,7 @@ class Sender:
                 max(30.0, float(os.getenv('YOUTUBE_SESSION_MAX_SECONDS', '21600'))))
 
     @staticmethod
-    def _write_deadline(stdin, buf, deadline):
+    def _write_deadline(stdin, buf, deadline, sess=None):
         """write على stdin مع مهلة: أنبوب ممتلئ يجب ألّا يُعلّق الخيط إلى الأبد.
 
         الوضع المحجوز وحده يجعل «المصدر صامت + FFmpeg لا يقرأ» حالة لا تنتهي: الخيط يبقى
@@ -758,6 +758,14 @@ class Sender:
                     continue
                 left = deadline - time.monotonic()
                 if left <= 0:
+                    # أثناء حشوٍ نشط: العملية حية (موت خرج حقيقي يقتلها ونراه بـpoll)
+                    # ونحن نغذّي إطارات مجمّدة قصدًا — انسداد قطعة مصدر أثناء طحن
+                    # خياطة ليس دليل موت خرج (مقيس: 13:06:13 و13:21:46 و10:24:57).
+                    # نجدّد بمهل قصيرة ما دام الحشو قائمًا، وسقف الحشو (90 ث) نفسه
+                    # يحدّ الصبر الكلي، فلا تعليق أبديًا ولا قتل لجلسة تُنقَذ.
+                    if sess is not None and sess.get('filling') and not sess.get('force_stop'):
+                        deadline = time.monotonic() + 2.0
+                        continue
                     raise SourceStalled('أنبوب FFmpeg ممتلئ ولا يقرأ منذ %.0f ث' % max(0.0, -left))
                 select.select([], [fd], [], min(0.5, left))
         finally:
@@ -857,7 +865,7 @@ class Sender:
                 try:
                     with sess['stdin_lock']:
                         if stall_limit:
-                            self._write_deadline(p.stdin, buf, self._deadline_base(sess) + stall_limit)
+                            self._write_deadline(p.stdin, buf, self._deadline_base(sess) + stall_limit, sess)
                         else:
                             view = memoryview(buf)
                             while view and not stop.is_set() and not sess['force_stop']:
