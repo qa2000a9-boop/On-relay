@@ -209,5 +209,75 @@ class FormatLockTests(unittest.TestCase):
             self.assertEqual(sender.send_mode(), 'copy')
 
 
+class _ExitSender:
+    """أصغر مرسل يراه _note_early_exit عند نهاية جلسة."""
+    def __init__(self, unstable=False, mode='matchgop', out=0.0):
+        self.format_unstable = unstable
+        self.last_exit_code = 187
+        self.last_failure_side = 'output'
+        self.last_source_gap = 0.0
+        self._snap = {'output_seconds': out, 'rtmp_phase': 'accepted',
+                      'source_bytes': 4096, 'send_mode': mode}
+    def snapshot(self): return dict(self._snap)
+    def send_mode(self): return self._snap['send_mode']
+    def request_sticky(self, *a, **k): return False
+
+
+class ManagerFormatLockTests(unittest.TestCase):
+    """قفل التطبيع محفوظ في السجلّ على مستوى (حساب، غرفة): إعادة بناء المرسل
+    لا تمحوه، وجلسة COPY مستقرة على نفس الغرفة وحدها تفكّه."""
+
+    def make_manager(self):
+        tmp = tempfile.TemporaryDirectory(prefix='fmt-lock-')
+        self.addCleanup(tmp.cleanup)
+        manager = ManagedYouTube('/bin/true', lambda u: None, lambda *a: None,
+                                 lambda: ['alice'], pathlib.Path(tmp.name) / 'journal.json')
+        manager.journal.change(lambda d: d['events'].update(
+            {'alice:R1': {'username': 'alice', 'room_id': 'R1'}}))
+        return manager
+
+    def test_instability_is_journaled_for_the_room(self):
+        manager = self.make_manager()
+        manager._note_early_exit('alice', _ExitSender(unstable=True), 11.0)
+        self.assertEqual(manager._format_lock_room('alice'), 'R1')
+
+    def test_fresh_sender_is_armed_from_the_journal(self):
+        manager = self.make_manager()
+        manager._note_early_exit('alice', _ExitSender(unstable=True), 11.0)
+        sender = Sender('/bin/true', lambda *a: None)
+        self.assertFalse(sender.format_unstable)
+        self.assertTrue(manager._arm_format_lock('alice', sender, 'R1'))
+        self.assertTrue(sender.format_unstable)
+
+    def test_lock_does_not_leak_into_a_new_room(self):
+        manager = self.make_manager()
+        manager._note_early_exit('alice', _ExitSender(unstable=True), 11.0)
+        sender = Sender('/bin/true', lambda *a: None)
+        self.assertFalse(manager._arm_format_lock('alice', sender, 'R2'))
+        self.assertFalse(sender.format_unstable)
+
+    def test_verified_copy_session_releases_the_lock(self):
+        manager = self.make_manager()
+        manager._note_early_exit('alice', _ExitSender(unstable=True), 11.0)
+        self.assertEqual(manager._format_lock_room('alice'), 'R1')
+        manager._note_early_exit('alice', _ExitSender(unstable=False, mode='copy', out=60.0), 65.0)
+        self.assertEqual(manager._format_lock_room('alice'), '')
+
+
+class WriteDeadlineTests(unittest.TestCase):
+    """مهلة كتابة stdin أثناء حشو/تبديل تُقاس على تقدّم FFmpeg لا على صمت المصدر."""
+
+    def test_normal_base_is_last_source_byte(self):
+        self.assertEqual(Sender._deadline_base({'last': 100.0, 'ff_last': 150.0}), 100.0)
+
+    def test_filling_base_follows_ffmpeg_progress(self):
+        self.assertEqual(Sender._deadline_base(
+            {'last': 100.0, 'ff_last': 150.0, 'filling': True}), 150.0)
+
+    def test_swapping_base_never_moves_backwards(self):
+        self.assertEqual(Sender._deadline_base(
+            {'last': 200.0, 'ff_last': 150.0, 'swapping': True}), 200.0)
+
+
 if __name__ == '__main__':
     unittest.main(argv=[sys.argv[0]], verbosity=2)

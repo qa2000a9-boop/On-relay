@@ -701,6 +701,18 @@ class Sender:
             raw = os.getenv('YOUTUBE_SOURCE_STALL_SECONDS', '12')
         return max(0.0, float(raw))
 
+    @staticmethod
+    def _deadline_base(sess):
+        """مرجع مهلة كتابة stdin: آخر بايت مصدر عادةً. أثناء حشو فجوة أو تبديل مصدر
+        فالصمت مخطّط له والضخّ قد يكون من خيط الحشو — المرجع يصير آخر تقدّم فعلي
+        من FFmpeg (ff_last)، فلا يُقتل خرج يعمل بتهمة «عالق» بينما المُرمِّز يطحن
+        إطارات مجمّدة أو يخيط مصدرًا جديدًا (مقيس: talolil 00:21:50 و00:30:49).
+        خرج محجوب حقًا يجمّد التقدّم أيضًا، فتمضي المهلة ويموت بنظافة كالعادة."""
+        base=float(sess.get('last') or 0)
+        if sess.get('filling') or sess.get('swapping'):
+            base=max(base,float(sess.get('ff_last') or 0))
+        return base
+
     def _stream_tuning(self):
         """ما يعادله في هذه الشجرة لخيارات Streamlink (المشروع لا يستعمل Streamlink أصلًا):
 
@@ -835,7 +847,7 @@ class Sender:
                 try:
                     with sess['stdin_lock']:
                         if stall_limit:
-                            self._write_deadline(p.stdin, buf, sess['last'] + stall_limit)
+                            self._write_deadline(p.stdin, buf, self._deadline_base(sess) + stall_limit)
                         else:
                             view = memoryview(buf)
                             while view and not stop.is_set() and not sess['force_stop']:

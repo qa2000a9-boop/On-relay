@@ -1020,6 +1020,7 @@ class ManagedYouTube:
         sender.on_sticky=self._remember_sender_mode
         sender.on_sticky_pending=self._remember_pending_sender_mode
         sender.on_sticky_clear=self._clear_sender_mode
+        self._arm_format_lock(u,sender,ev.get('room_id'))
         forced=self.forced_mode(u)
         saved_mode=str(ev.get('sender_mode') or self._sender_sticky.get(u) or '')
         pending=self._sender_pending.get(u)
@@ -1321,6 +1322,42 @@ class ManagedYouTube:
             self.log(user, '[WATCHDOG] الاستقبال يقبل التدفق؛ مُسح تأجيل العقاب وأثره من اللوحة (النوافذ: %d)' % cleared)
         return cleared
 
+    def _format_lock_room(self,user):
+        try:return str((self.journal.read().get('streams',{}).get(user) or {}).get('format_lock_room') or '')
+        except Exception:return ''
+
+    def _note_format_instability(self,user,sender):
+        """قفل تطبيع محفوظ على مستوى (حساب، غرفة): الجسر وثّق GOP/DTS مضطربًا على
+        هذا المرسل، لكن start_sender يبني مرسلًا جديدًا عند كل إعادة إشراف فيُنسى
+        قفل مثيله (مقيس: 18_x200 رجع copy بعد إعادة بناء فماتت جلسته). الحفظ في
+        سجلّ القنوات يجعل أول جلسة بعد أي إعادة بناء تبدأ مطبّعة. الفكّ مشروط:
+        جلسة COPY نظيفة ≥25 ث على نفس الغرفة (فحص حاكم البطء عادة) تعني أن المصدر
+        تصالح. غرفة جديدة = صفحة بيضاء دائمًا."""
+        try:unstable=bool(getattr(sender,'format_unstable',False))
+        except Exception:unstable=False
+        room=''
+        for ev in self.journal.read().get('events',{}).values():
+            if ev.get('username')==user and ev.get('room_id'):room=str(ev['room_id'])
+        if not room:return
+        if unstable:
+            if self._format_lock_room(user)!=room:
+                self.streams_change(user,format_lock_room=room)
+                self.log(user,'[FORMAT] وُثّق اضطراب صيغة على هذه الغرفة؛ حُفظ قفل التطبيع في السجلّ فلا يُنسى بإعادة بناء الناشر')
+            return
+        if self._format_lock_room(user)==room:
+            try:snap=sender.snapshot() or {}
+            except Exception:snap={}
+            if str(snap.get('send_mode') or '')=='copy' and float(snap.get('output_seconds') or 0)>=25:
+                self.streams_change(user,format_lock_room='')
+                self.log(user,'[FORMAT] جلسة COPY مستقرة ≥25 ث على نفس الغرفة؛ فُكّ قفل التطبيع المحفوظ')
+
+    def _arm_format_lock(self,user,sender,room):
+        if room and self._format_lock_room(user)==str(room):
+            sender.format_unstable=True
+            self.log(user,'[FORMAT] قفل تطبيع محفوظ لهذه الغرفة من اضطراب سابق؛ نبدأ مطبّعًا بدل إعادة اكتشافه بموت جلسات')
+            return True
+        return False
+
     def _note_early_exit(self, user, sender, lasted):
         """وتيرة إعادة الاتصال عند رفض الوجهة: يوتيوب يقفل الاتصال بعد ثوانٍ من كل محاولة
         (رمز 187 أو قطعه من الخادم) — هذا رفض عند حافة الاستقبال لا صمت مصدر، والنقر كل 15ث
@@ -1330,6 +1367,7 @@ class ManagedYouTube:
         output_side = getattr(sender, 'last_failure_side', '') == 'output'
         if code is None and not output_side:
             return                              # لم تخرج العملية وحدَها: لا حكم على الوجهة
+        self._note_format_instability(user, sender)
         gap = float(getattr(sender, 'last_source_gap', 0.0) or 0.0)
         if gap >= float(os.getenv('YOUTUBE_SOURCE_GAP_SUSPECT_SECONDS', '8')) and not output_side:
             # جوع مصدر لا رفض وجهة: التأجيل هنا يطيل أمد الصمت الذي يراه المشاهدون. نُسرّع
