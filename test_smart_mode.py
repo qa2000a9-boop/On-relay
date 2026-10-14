@@ -274,6 +274,14 @@ class WriteDeadlineTests(unittest.TestCase):
         self.assertEqual(Sender._deadline_base(
             {'last': 100.0, 'ff_last': 150.0, 'filling': True}), 150.0)
 
+    def test_filling_base_counts_successful_fill_writes(self):
+        self.assertEqual(Sender._deadline_base(
+            {'last': 100.0, 'ff_last': 120.0, 'fill_emit_at': 150.0, 'filling': True}), 150.0)
+
+    def test_fill_credit_does_not_apply_while_swapping(self):
+        self.assertEqual(Sender._deadline_base(
+            {'last': 100.0, 'ff_last': 90.0, 'fill_emit_at': 150.0, 'swapping': True}), 100.0)
+
     def test_swapping_base_never_moves_backwards(self):
         self.assertEqual(Sender._deadline_base(
             {'last': 200.0, 'ff_last': 150.0, 'swapping': True}), 200.0)

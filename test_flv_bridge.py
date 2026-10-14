@@ -75,7 +75,8 @@ events=[]
 b=FLVBridge(detect_format_change=True,allow_raise=lambda:True,user='alice',
             event_logger=lambda user,event,details:events.append((user,event,details)))
 avc_input=flv(tag(9,0,seq('avc1',AVC_A)),tag(9,0,coded('avc1',VIDEO_A,b'\xff\xff\xfe')),
-              tag(9,40,seq('avc1',AVC_B)),tag(9,40,coded('avc1',VIDEO_A)))
+              tag(9,40,seq('avc1',AVC_B)),tag(9,40,coded('avc1',VIDEO_A)),
+              tag(9,80,coded('avc1',VIDEO_A,frame=1)))
 avc_out=chunked(b,avc_input);avc_tags=parse(avc_out)
 check('AVC configuration replacement stays in one bridge session',b.format_changes==1)
 check('AVC replacement is not classified as a codec switch',b.codec_changes==0 and b.video_codec=='avc1')
@@ -83,11 +84,13 @@ check('both AVC configuration records are emitted in order',
       [x[2][5:] for x in avc_tags if x[0]==9 and x[2][1:2]==b'\x00']==[AVC_A,AVC_B])
 check('AVC coded bytes and signed CTS pass unchanged',
       [x[2] for x in avc_tags if x[0]==9 and x[2][1:2]==b'\x01']==
-      [coded('avc1',VIDEO_A,b'\xff\xff\xfe'),coded('avc1',VIDEO_A)])
-check('continuous-source DTS is preserved exactly',[x[1] for x in avc_tags]==[0,0,40,40])
+      [coded('avc1',VIDEO_A,b'\xff\xff\xfe'),coded('avc1',VIDEO_A,frame=1)])
+check('dependent frame after a changed record is held for a clean keyframe',
+      any(x[1]=='KEYFRAME_RESYNC' and x[2].get('dropped_tags')==1 for x in events),str(events))
+check('continuous-source DTS is preserved exactly',[x[1] for x in avc_tags]==[0,0,40,80])
 check('AVC config and resolution changes are recorded with broadcaster identity',
-      [x[1] for x in events]==['STREAM_CONFIG','DECODER_CONFIG_CHANGE','RESOLUTION_CHANGE'] and
-      events[-1][0]=='alice' and events[-1][2]['new_width']==640)
+      [x[1] for x in events]==['STREAM_CONFIG','DECODER_CONFIG_CHANGE','RESOLUTION_CHANGE','KEYFRAME_RESYNC'] and
+      events[2][0]=='alice' and events[2][2]['new_width']==640)
 
 # A complete avcC may itself contain accumulated arrays. Preserve the record as a unit rather
 # than trying to append old records with potentially conflicting parameter-set IDs.
@@ -121,11 +124,11 @@ reconnect_events=[]
 br=FLVBridge(user='alice',event_logger=lambda user,event,details:reconnect_events.append((event,details)))
 first=br.feed(flv(tag(9,100,seq('avc1',AVC_A)),tag(9,140,coded('avc1',VIDEO_A))))
 last=br.last_out_ts;br.reconnect()
-second=br.feed(flv(tag(18,0,b'metadata'),tag(9,0,seq('avc1',AVC_A)),tag(9,40,coded('avc1',VIDEO_A))))
+second=br.feed(flv(tag(18,0,b'metadata'),tag(9,0,seq('avc1',AVC_A)),tag(9,40,coded('avc1',VIDEO_A,frame=1))))
 joined=parse(first+second)
 check('reattach drops second FLV header and startup metadata',len(second)>0 and not second.startswith(b'FLV') and all(x[0]!=18 for x in joined))
 check('source reattach is recorded without claiming RTMP closure',
-      reconnect_events[-1][0]=='RECONNECT' and reconnect_events[-1][1]['outbound_rtmp_reused'] is True)
+      any(e[0]=='RECONNECT' and e[1]['outbound_rtmp_reused'] is True for e in reconnect_events))
 check('reattach drops only identical startup decoder record',sum(1 for x in joined if x[0]==9 and x[2][1:2]==b'\x00')==1)
 check('reattach shifts DTS once while preserving valid equal timestamps',
       br.last_out_ts>last and all(a[1]<=z[1] for a,z in zip(joined,joined[1:])))
@@ -146,7 +149,7 @@ bs=FLVBridge(detect_format_change=True,user='alice',
 switch=bs.feed(flv(tag(9,0,seq('avc1',AVC_A)),tag(9,1,coded('avc1',VIDEO_A)),
                    tag(9,40,seq('hvc1',HEVC_A,legacy=False)),tag(9,41,coded('hvc1',VIDEO_H,legacy=False))))
 switch_tags=parse(switch)
-check('AVC to HEVC transition does not raise or truncate bridge output',len(switch_tags)==4)
+check('AVC to HEVC transition holds dependents for a keyframe without raising',len(switch_tags)==3)
 check('codec transition is separately observable',bs.format_changes==1 and bs.codec_changes==1 and bs.video_codec=='hvc1')
 check('codec transition writes CODEC_CHANGE without stopping the bridge','CODEC_CHANGE' in switch_events)
 
@@ -218,6 +221,31 @@ if ff and pathlib.Path(ff).is_file():
             check('FFmpeg copy preserves %s encoded access units byte-for-byte'%name,units==[payload,payload])
 else:
     print('SKIP  FFmpeg decoder-record remux checks (ffmpeg unavailable)')
+
+# --- Keyframe gate: splices/config changes resume only on a clean IDR, so the
+# viewer sees the held picture instead of gray/colour-static error concealment ---
+gev=[];bg=FLVBridge(user='alice',event_logger=lambda user,event,details:gev.append((event,details)))
+bg.feed(flv(tag(9,0,seq('avc1',AVC_A)),tag(9,0,coded('avc1',VIDEO_A,frame=1)),
+            tag(9,40,coded('avc1',VIDEO_H,frame=2))))
+bg.reconnect()
+seg2=flv(tag(9,100,seq('avc1',AVC_A)),tag(9,100,coded('avc1',VIDEO_H,frame=2)),
+         tag(8,120,b'\xaf\x01\x11\x22'),
+         tag(9,140,coded('avc1',VIDEO_H,frame=2)),tag(9,180,coded('avc1',VIDEO_A,frame=1)),
+         tag(9,220,coded('avc1',VIDEO_H,frame=2)))
+out_g=parse(b'FLV\x01\x05\x00\x00\x00\x09\x00\x00\x00\x00'+bg.feed(seg2))
+check('post-reconnect inter frames are held until a keyframe',
+      [t[2] for t in out_g if t[0]==9]==[coded('avc1',VIDEO_A,frame=1),coded('avc1',VIDEO_H,frame=2)],
+      str(out_g))
+check('audio flows while the video gate is closed',any(t[0]==8 for t in out_g),str(out_g))
+check('keyframe resync is recorded with the dropped count',
+      ('KEYFRAME_RESYNC',{'dropped_tags':2,'capped':False}) in gev,str(gev))
+gev2=[];bg2=FLVBridge(user='alice',event_logger=lambda u,e,d:gev2.append((e,d)))
+bg2.feed(flv(tag(9,0,seq('avc1',AVC_A)),tag(9,0,coded('avc1',VIDEO_A,frame=1))))
+out_c=parse(b'FLV\x01\x05\x00\x00\x00\x09\x00\x00\x00\x00'+bg2.feed(
+    tag(9,40,seq('avc1',AVC_B))+tag(9,40,coded('avc1',VIDEO_H,frame=2))+
+    tag(9,80,coded('avc1',VIDEO_A,frame=1))))
+check('config change holds dependents until the next keyframe',
+      [t[2] for t in out_c if t[0]==9]==[seq('avc1',AVC_B),coded('avc1',VIDEO_A,frame=1)],str(out_c))
 
 # --- Gap filler: frozen keyframes keep the timeline (and YouTube leg) alive ---
 b2=FLVBridge(user='alice',event_logger=lambda *a:None)

@@ -711,6 +711,12 @@ class Sender:
         base=float(sess.get('last') or 0)
         if sess.get('filling') or sess.get('swapping'):
             base=max(base,float(sess.get('ff_last') or 0))
+            if sess.get('filling'):
+                # كتابة حشو ناجحة دليل مباشر أن FFmpeg يبتلع مدخله الآن (المُرمِّز
+                # يطحن قفزة/تبديلًا لكنه حيّ): تُحتسب مهلة المضخّة منها أيضًا فلا
+                # تموت الجلسة (مقيس: موتان 10:24:57 و10:25:40 أثناء حشو+تبديل).
+                # خرج محجوب حقًا يُجمّد كتابات الحشو نفسها فتمضي المهلة كالعادة.
+                base=max(base,float(sess.get('fill_emit_at') or 0))
         return base
 
     def _stream_tuning(self):
@@ -781,7 +787,7 @@ class Sender:
         stdin، ويوتيوب يبقى مستقبِلًا على آخر ما وصل — لذا يُقاس تدفق البيانات لا حالة العملية.
         """
         sess.setdefault('stdin_lock', threading.Lock())
-        sess.setdefault('filling', False); sess.setdefault('filling_at', 0.0)
+        sess.setdefault('filling', False); sess.setdefault('filling_at', 0.0); sess.setdefault('fill_emit_at', 0.0)
         it = response.iter_content(None).__iter__()
         deadline = time.monotonic() + sess['max_seconds']
         chunk_wait = min(read_timeout, max(1.0, self._stall_seconds() / 3.0)) if self._stall_seconds() else read_timeout
@@ -1070,7 +1076,7 @@ class Sender:
                 'stall_reason': '', 'spawned': False, 'spawn_error': '',
                 'writing': False, 'output_failure': False, 'connection_event': False,
                 'ff_last': time.monotonic(),
-                'stdin_lock': threading.Lock(), 'filling': False, 'filling_at': 0.0}
+                'stdin_lock': threading.Lock(), 'filling': False, 'filling_at': 0.0, 'fill_emit_at': 0.0}
         self.set(status='الاتصال بيوتيوب', source=candidate['label'], output_seconds=0,
                  last_output_at=None, stalled=False, last_source_at=sess['last'], source_bytes=0,
                  rtmp_phase='')
@@ -1285,7 +1291,7 @@ class Sender:
                                     view=view[n:]
                         except (BrokenPipeError,OSError,ValueError):
                             return
-                        fill_state['emitted']+=1;fill_state['last_emit']=time.monotonic()
+                        fill_state['emitted']+=1;fill_state['last_emit']=time.monotonic();sess['fill_emit_at']=fill_state['last_emit']
                 except Exception:
                     sess['filling']=False
                     return

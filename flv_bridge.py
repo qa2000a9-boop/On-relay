@@ -79,6 +79,8 @@ class FLVBridge:
         self._video_samples=deque();self._bitrate_kbps=None;self._bitrate_check_ts=None
         self._last_keyframe_ts=None;self._keyframe_interval=None;self._keyframe_event_ts=None
         self._last_keyframe_tag=None  # آخر وسم إطار مفتاحي مُرسل كاملًا: مادة حشو الفجوات
+        self._await_keyframe=False    # بوّابة الاستئناف: لا إطارات مرجعية حتى أول مفتاحي نظيف
+        self._gate_dropped=0
     def _event(self,event,details):
         try:self.event_logger(self.user,event,details)
         except Exception:pass
@@ -117,6 +119,10 @@ class FLVBridge:
         self.skip_script=True
         self.skip_same_cfg=True
         self.ts_bias_pending=self.last_out_ts is not None
+        # الخياطة الجديدة قد تبدأ من منتصف GOP: إطاراتها المرجعية تشير إلى صور لم
+        # تصل يوتيوب/المُرمِّز قط، وتمريرها يرسم رصاصيًا وألوان تشويش عند المشاهدين
+        # حتى أول مفتاحي. البوّابة تسقطها وتبقي الصورة المجمّدة/الأخيرة حتى مفتاحي نظيف.
+        self._await_keyframe=True;self._gate_dropped=0
         self._event('RECONNECT',{'scope':'tiktok_http','outbound_rtmp_reused':True,
                                  'last_output_dts_ms':self.last_out_ts})
     def freeze_bytes(self,step_ms=2000):
@@ -192,6 +198,10 @@ class FLVBridge:
                         self._event('STREAM_CONFIG',{'codec':codec,'width':new_size[0] if new_size else None,
                             'height':new_size[1] if new_size else None,'config_bytes':len(signature)-4})
                     self.video_cfg=signature;self.video_codec=codec;self.video_size=new_size
+                    if changed:
+                        # إعداد فكّ جديد من نفس الجلسة: الإطارات التالية قد ترجع إلى صور
+                        # مشفّرة بالإعداد القديم — نفس بوّابة المفتاحي حتى IDR نظيف.
+                        self._await_keyframe=True;self._gate_dropped=0
                     # Only the first identical record after reconnect is redundant. A changed
                     # record is emitted now, before any dependent coded frame in this input.
                     if self.skip_same_cfg:
@@ -214,6 +224,22 @@ class FLVBridge:
                 coded=(enhanced and packet in (1,3)) or (not enhanced and codec_id==7 and packet==1)
                 is_keyframe=coded and ((body[0]>>4)&7)==1
                 if coded:self._observe_frame(out_ts,len(body),is_keyframe)
+            if self._await_keyframe and kind==9 and coded:
+                if is_keyframe:
+                    self._await_keyframe=False
+                    self._event('KEYFRAME_RESYNC',{'dropped_tags':self._gate_dropped,'capped':False})
+                    self._gate_dropped=0
+                else:
+                    self._gate_dropped+=1
+                    if self._gate_dropped>=300:
+                        # مصدر شاذ بلا مفتاحي قادم: لا نجاعة في تجويع الفيديو أكثر من
+                        # ~10 ثوانٍ؛ نفتح ونترك أول مفتاحي حقيقي ينظّف الصورة.
+                        self._await_keyframe=False
+                        self._event('KEYFRAME_RESYNC',{'dropped_tags':self._gate_dropped,'capped':True})
+                        self._gate_dropped=0
+                    else:
+                        offset+=total
+                        continue
             header[1:4]=len(body).to_bytes(3,'big')
             tag_bytes=bytes(header)+body+(11+len(body)).to_bytes(4,'big')
             if is_keyframe:self._last_keyframe_tag=tag_bytes
