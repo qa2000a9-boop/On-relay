@@ -702,6 +702,42 @@ class Sender:
         return max(0.0, float(raw))
 
     @staticmethod
+    def _fill_output_grace():
+        """كم ثانية بلا تقدّم خرج فعلي أثناء الحشو قبل إعلان انسداد RTMPS."""
+        try:
+            return min(45.0, max(10.0, float(os.getenv('YOUTUBE_FILL_OUTPUT_GRACE_SECONDS', '25'))))
+        except (TypeError, ValueError):
+            return 25.0
+
+    @staticmethod
+    def _fill_output_stale(sess, now, grace, output_seconds=-1):
+        """True when a fill is running but FFmpeg output has stopped advancing.
+
+        A healthy frozen fill still makes the encoder/muxer emit progress, so
+        no progress for the whole grace window means the planned silence is
+        hiding a blocked RTMPS output rather than keeping a live leg warm.
+        Sessions that have not produced any output yet are left to the normal
+        startup/progress watchdog.
+        """
+        if not sess or not sess.get('filling') or output_seconds < 0:
+            return False
+        since = float(sess.get('fill_since') or 0)
+        ff_last = float(sess.get('ff_last') or 0)
+        return bool(since and ff_last and now - since >= grace and now - ff_last > grace)
+
+    @staticmethod
+    def _fill_write_renew_allowed(sess):
+        """Whether a blocked stdin write may renew its deadline during fill."""
+        if not sess or not sess.get('filling') or sess.get('force_stop'):
+            return False
+        now = time.monotonic()
+        until = float(sess.get('fill_until') or 0)
+        if until and now >= until:
+            return False
+        ff_last = float(sess.get('ff_last') or 0)
+        return not ff_last or now - ff_last <= Sender._fill_output_grace()
+
+    @staticmethod
     def _deadline_base(sess):
         """مرجع مهلة كتابة stdin: آخر بايت مصدر عادةً. أثناء حشو فجوة أو تبديل مصدر
         فالصمت مخطّط له والضخّ قد يكون من خيط الحشو — المرجع يصير آخر تقدّم فعلي
@@ -761,10 +797,10 @@ class Sender:
                     # أثناء حشوٍ نشط: العملية حية (موت خرج حقيقي يقتلها ونراه بـpoll)
                     # ونحن نغذّي إطارات مجمّدة قصدًا — انسداد قطعة مصدر أثناء طحن
                     # خياطة ليس دليل موت خرج (مقيس: 13:06:13 و13:21:46 و10:24:57).
-                    # نجدّد بمهل قصيرة ما دام الحشو قائمًا، وسقف الحشو (90 ث) نفسه
-                    # يحدّ الصبر الكلي، فلا تعليق أبديًا ولا قتل لجلسة تُنقَذ.
-                    if (sess is not None and sess.get('filling') and not sess.get('force_stop')
-                            and time.monotonic() < float(sess.get('fill_until') or 0)):
+                    # نجدّد بمهل قصيرة ما دام الحشو قائمًا والخرج يتقدّم فعليًا، وسقف الحشو (90 ث) نفسه
+                    # يحدّ الصبر الكلي، فلا تعليق أبديًا ولا قتل لجلسة تُنقَذ. بلا تقدّم خرج
+                    # فالحشو يخفي انسداد RTMPS؛ لا تجديد عندها ويستيقظ الحارس فورًا.
+                    if Sender._fill_write_renew_allowed(sess):
                         deadline = time.monotonic() + 2.0
                         continue
                     raise SourceStalled('أنبوب FFmpeg ممتلئ ولا يقرأ منذ %.0f ث' % max(0.0, -left))
@@ -1316,6 +1352,7 @@ class Sender:
             # ---- الحارس: لا تعتمد على poll() ولا على رمز الخروج ----
             stall_limit = self._stall_seconds()
             progress_limit = max(30.0, float(os.getenv('YOUTUBE_PROGRESS_STALL_SECONDS', '60')))
+            fill_output_grace = self._fill_output_grace()
             next_report = 0.0
             while not stop.is_set():
                 if self.pending_sticky and self.apply_pending_sticky(user):
@@ -1326,6 +1363,8 @@ class Sender:
                 # حيًا ويوتيوب يبقى على آخر ثانية — وهذا هو التعليق الذي شكا منه المستخدم.
                 # في HLS يستحيل القياس إلا على FFmpeg (هو من يفتح القائمة)، فنقبل تقدّمه.
                 _fresh = (sess['ff_last'] if response is None else sess['last'])
+                fill_output_stale = self._fill_output_stale(
+                    sess, now, fill_output_grace, progress['seconds'])
                 swap_for = (now - float(sess.get('swap_started') or 0)) if sess.get('swapping') else 0.0
                 # Give a newly opened HTTP source time to deliver its first actual bytes.
                 # Do not alter sess['last']: source age remains honest while we wait.
@@ -1408,11 +1447,12 @@ class Sender:
                         continue
                 if (stall_limit and now - _fresh > stall_limit and
                         (not recent_attach or sess.get('output_failure') or sess.get('writing')) and
-                        not (sess.get('filling') and now<float(sess.get('fill_until') or 0)) and
+                        not (sess.get('filling') and now<float(sess.get('fill_until') or 0)
+                             and not fill_output_stale) and
                         (not sess.get('swapping') or swap_for > stall_limit)):
                     # A full stdin pipe proves the source delivered a chunk but FFmpeg stopped
                     # consuming it. Reopening TikTok cannot repair a blocked RTMPS output.
-                    if sess.get('writing') or sess.get('output_failure'):
+                    if sess.get('writing') or sess.get('output_failure') or fill_output_stale:
                         self.last_failure_side = 'output'
                         sess['output_failure'] = True
                     elif not tried_reattach:
@@ -1430,6 +1470,10 @@ class Sender:
                         except (OSError, ValueError):
                             pass
                     if sess.get('output_failure'):
+                        if fill_output_stale:
+                            raise SourceStalled('توقف خرج RTMPS أثناء الحشو: لا تقدّم فعلي منذ %.0f ث '
+                                                'رغم إطارات/صوت الحشو (صمت المصدر %.0f ث)'
+                                                % (now - float(sess.get('ff_last') or now), now - _fresh))
                         raise SourceStalled('توقف FFmpeg عن استهلاك المصدر لأن خرج RTMPS عالق منذ %.0f ث'
                                             % (now - _fresh))
                     self.last_failure_side = 'source'

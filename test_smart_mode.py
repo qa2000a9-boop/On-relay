@@ -206,6 +206,24 @@ class WriteDeadlineRenewalTests(unittest.TestCase):
         self.assertGreater(elapsed, 1.8)   # تجدّدت مرة على الأقل بدل الموت الفوري
         self.assertLess(elapsed, 8.0)
 
+    def test_fill_output_stale_requires_running_fill_and_progress(self):
+        sess = {'filling': True, 'fill_since': 900.0, 'ff_last': 980.0}
+        self.assertFalse(Sender._fill_output_stale(sess, 1000.0, 25.0, 10.0))
+        sess['ff_last'] = 970.0
+        self.assertTrue(Sender._fill_output_stale(sess, 1000.0, 25.0, 10.0))
+        self.assertFalse(Sender._fill_output_stale(sess, 1000.0, 25.0, -1))
+        sess['filling'] = False
+        self.assertFalse(Sender._fill_output_stale(sess, 1000.0, 25.0, 10.0))
+
+    def test_fill_write_renewal_requires_fresh_output(self):
+        now = time.monotonic()
+        fresh = {'filling': True, 'ff_last': now, 'fill_until': now + 90}
+        stale = {'filling': True, 'ff_last': now - 60, 'fill_until': now + 90}
+        expired = {'filling': True, 'ff_last': now, 'fill_until': now - 1}
+        self.assertTrue(Sender._fill_write_renew_allowed(fresh))
+        self.assertFalse(Sender._fill_write_renew_allowed(stale))
+        self.assertFalse(Sender._fill_write_renew_allowed(expired))
+
 
 class FormatLockTests(unittest.TestCase):
     """مصدر بفاصل إطارات مفتاحية مضطرب (قياس الجسر) لا يُنسخ: يُطبَّع حتى نهاية
