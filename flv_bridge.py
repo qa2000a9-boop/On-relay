@@ -26,6 +26,7 @@ References:
 - GStreamer bugs 797255/797256 (stream headers/caps changes in streamable FLV)
 """
 import os
+import threading
 from collections import deque
 from stream_monitor import log_event, video_dimensions
 
@@ -141,6 +142,7 @@ class FLVBridge:
         self.last_out_ts=None
         self.ts_bias=0
         self.ts_bias_pending=False
+        self._lock=threading.RLock()
         self._video_samples=deque();self._bitrate_kbps=None;self._bitrate_check_ts=None
         self._last_keyframe_ts=None;self._keyframe_interval=None;self._keyframe_event_ts=None
         self._last_keyframe_tag=None  # آخر وسم إطار مفتاحي مُرسل كاملًا: مادة حشو الفجوات
@@ -177,6 +179,9 @@ class FLVBridge:
                 self._keyframe_interval=interval if old is None else old*0.7+interval*0.3
             self._last_keyframe_ts=ts
     def reconnect(self):
+        with self._lock:
+            return self._reconnect_locked()
+    def _reconnect_locked(self):
         """Prepare to splice a new TikTok FLV into the same FFmpeg stdin.
 
         ``video_cfg`` stays live so an identical startup record can be omitted while a changed
@@ -196,6 +201,9 @@ class FLVBridge:
         self._event('RECONNECT',{'scope':'tiktok_http','outbound_rtmp_reused':True,
                                  'last_output_dts_ms':self.last_out_ts})
     def freeze_bytes(self,step_ms=2000):
+        with self._lock:
+            return self._freeze_bytes_locked(step_ms)
+    def _freeze_bytes_locked(self,step_ms=2000):
         """وسم الإطار المفتاحي الأخير مكرّرًا بطابع زمني متقدّم: صورة مجمّدة صحيحة
         التشكيل تُبقي الخطّ الزمني (ووصلة يوتيوب) حيًّا أثناء صمت المصدر، بدل صمتٍ
         تقفل بعده حافة يوتيوب النشر (~14-20 ث موثّق). أول وسم حقيقي بعد الحشو يأخذ
@@ -226,6 +234,9 @@ class FLVBridge:
         return bytes([self._audio_byte0,0])+value.to_bytes(2,'big')
 
     def freeze_span_bytes(self,step_ms=2000):
+        with self._lock:
+            return self._freeze_span_bytes_locked(step_ms)
+    def _freeze_span_bytes_locked(self,step_ms=2000):
         """Frozen keyframe for one fill step plus silent AAC covering the span.
 
         TikTok audio is HE-AAC: a bare AAC-LC silent frame under an HE header
@@ -263,6 +274,9 @@ class FLVBridge:
         return b''.join(parts)+video
 
     def feed(self,chunk):
+        with self._lock:
+            return self._feed_locked(chunk)
+    def _feed_locked(self,chunk):
         self.buffer.extend(chunk);output=bytearray()
         if not self.header_done:
             if len(self.buffer)<9:return b''
@@ -279,7 +293,7 @@ class FLVBridge:
             if len(self.buffer)-offset<total:break
             body=bytes(self.buffer[offset+11:offset+11+size]);tag_type=header[0]
             if tag_type & 0x20:raise ValueError('Filtered/encrypted FLV tag is unsupported')
-            kind = tag_type & 31;raw_ts=_tag_ts(header);audio_prepend=False
+            kind = tag_type & 31;raw_ts=_tag_ts(header);audio_prepend=False;tag_is_seq=False
             if kind==18 and self.skip_script:
                 offset+=total
                 continue
@@ -297,6 +311,7 @@ class FLVBridge:
             if kind==9:
                 signature=_video_signature(body)
                 if signature is not None:
+                    tag_is_seq=True
                     previous=self.video_cfg;old_size=self.video_size
                     changed=previous is not None and signature!=previous
                     codec=signature[:4].decode('ascii','replace')
@@ -336,6 +351,7 @@ class FLVBridge:
             if kind==8 and len(body)>=2 and (body[0]>>4)==10:  # AAC audio
                 self._audio_byte0=body[0]
                 if body[1]==0:  # sequence header: learn the source audio config
+                    tag_is_seq=True
                     self.audio_cfg=body[2:]
                     self._audio_seq_payload=bytes(body)
                     parsed=_asc_info(body[2:])
@@ -353,10 +369,19 @@ class FLVBridge:
                         audio_prepend=True
                         self._fill_declared_lc=False
                     self._fill_cursor=None
-            if self.ts_bias_pending:
-                self.ts_bias=(self.last_out_ts or 0)+40-raw_ts
-                self.ts_bias_pending=False
-            out_ts=raw_ts+self.ts_bias
+            if self.ts_bias_pending and tag_is_seq and self.last_out_ts is not None:
+                # ترويسات الإعداد (AVC/AAC SequenceStart) كثيرًا ما تحمل طابع 0 أو
+                # طابعًا لا يمثّل أول عيّنة وسائط. لا تدعها تضع انحياز الخياطة:
+                # لو استهلكته بطابع 0 صار الانحياز ‏last_out+40، ثم قفز أول إطار
+                # حقيقي (DTS بعيد) ملايين الميلي ثانية إلى المستقبل فينهار خطّ
+                # الإخراج الزمني ويُهمل يوتيوب التدفق رغم أن FFmpeg «يتقدّم».
+                # نُلصق الترويسة عند نقطة الخياطة، ويبقى الانحياز لأول وسم وسائط.
+                out_ts=self.last_out_ts+40
+            else:
+                if self.ts_bias_pending:
+                    self.ts_bias=(self.last_out_ts or 0)+40-raw_ts
+                    self.ts_bias_pending=False
+                out_ts=raw_ts+self.ts_bias
             _set_tag_ts(header, out_ts)
             # Equal DTS across audio/video (or config/frame) is valid and must not be rewritten.
             # Only reconnect() adds one constant bias; last_out_ts tracks the emitted maximum.

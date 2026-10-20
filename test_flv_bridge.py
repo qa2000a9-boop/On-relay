@@ -140,6 +140,29 @@ check('reattach never suppresses a changed decoder record',
       [x[2][5:] for x in changed if x[0]==9 and x[2][1:2]==b'\x00']==[AVC_A,AVC_B])
 check('changed reattach remains on one FLV byte stream',not part2.startswith(b'FLV') and bc.format_changes==1)
 
+# A sequence header stamped 0 must not consume the splice bias: the first real
+# frame of a refreshed TikTok FLV can carry a far-away room DTS, and letting a
+# ts=0 header set the bias makes that frame leap millions of ms into the future
+# (the output timeline collapses and YouTube discards the leg as noData).
+bh0=FLVBridge(user='alice',event_logger=lambda *a:None)
+bh0.feed(flv(tag(9,1000,seq('avc1',AVC_A)),tag(9,1000,coded('avc1',VIDEO_A,frame=1)),
+             tag(9,1040,coded('avc1',VIDEO_H,frame=2))))
+bh0.freeze_span_bytes(2000);bh0.reconnect()
+out_h0=parse(b'FLV\x01\x05\x00\x00\x00\x09\x00\x00\x00\x00'+bh0.feed(flv(
+    tag(9,0,seq('avc1',AVC_B)),tag(9,500000,coded('avc1',VIDEO_A,frame=1)),
+    tag(9,500040,coded('avc1',VIDEO_H,frame=2)))))
+check('ts=0 changed video header does not consume splice bias',
+      [t[1] for t in out_h0]==[3080,3120,3160],str([t[1] for t in out_h0]))
+ba0=FLVBridge(user='alice',event_logger=lambda *a:None)
+ba0.feed(flv(tag(9,1000,seq('avc1',AVC_A)),tag(9,1000,coded('avc1',VIDEO_A,frame=1)),
+             tag(9,1040,coded('avc1',VIDEO_H,frame=2))))
+ba0.freeze_span_bytes(2000);ba0.reconnect()
+out_a0=parse(b'FLV\x01\x05\x00\x00\x00\x09\x00\x00\x00\x00'+ba0.feed(flv(
+    tag(8,0,b'\xaf\x00\x12\x10'),tag(9,0,seq('avc1',AVC_A)),
+    tag(9,500000,coded('avc1',VIDEO_A,frame=1)))))
+check('ts=0 audio header does not consume splice bias',
+      [t[1] for t in out_a0]==[3080,3120],str([t[1] for t in out_a0]))
+
 # The byte bridge can represent a FourCC transition without raising or closing. FFmpeg 7 creates
 # a new late AVStream for such a transition, so production source selection still pins one codec;
 # same-codec decoder-record replacement above is the fully verified path.

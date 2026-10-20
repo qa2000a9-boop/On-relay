@@ -224,6 +224,26 @@ class WriteDeadlineRenewalTests(unittest.TestCase):
         self.assertFalse(Sender._fill_write_renew_allowed(stale))
         self.assertFalse(Sender._fill_write_renew_allowed(expired))
 
+    def test_fill_output_stale_detects_blocked_emission_and_inflated_progress(self):
+        # FFmpeg's counter looks fresh, but no fill chunk has completed writing:
+        # the pipe/filler is blocked, so the fill must not shield the session.
+        sess = {'filling': True, 'fill_since': 900.0, 'ff_last': 990.0,
+                'fill_emit_at': 900.0}
+        self.assertTrue(Sender._fill_output_stale(sess, 1000.0, 25.0, 10.0))
+        # Output seconds racing far ahead of wall time during a fill is a
+        # timestamp leap (bad splice), not live delivery YouTube will play.
+        sess = {'filling': True, 'fill_since': 900.0, 'ff_last': 990.0,
+                'fill_emit_at': 990.0, 'fill_out_start': 100.0}
+        self.assertTrue(Sender._fill_output_stale(sess, 1000.0, 25.0, 1000.0))
+        sess['fill_out_start'] = 905.0
+        self.assertFalse(Sender._fill_output_stale(sess, 1000.0, 25.0, 1000.0))
+
+    def test_fill_write_renewal_requires_fresh_emission(self):
+        now = time.monotonic()
+        sess = {'filling': True, 'ff_last': now, 'fill_until': now + 90,
+                'fill_emit_at': now - 60}
+        self.assertFalse(Sender._fill_write_renew_allowed(sess))
+
 
 class FormatLockTests(unittest.TestCase):
     """مصدر بفاصل إطارات مفتاحية مضطرب (قياس الجسر) لا يُنسخ: يُطبَّع حتى نهاية

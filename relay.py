@@ -723,7 +723,22 @@ class Sender:
             return False
         since = float(sess.get('fill_since') or 0)
         ff_last = float(sess.get('ff_last') or 0)
-        return bool(since and ff_last and now - since >= grace and now - ff_last > grace)
+        if not since or not ff_last or now - since < grace:
+            return False
+        if now - ff_last > grace:
+            return True
+        # كاتب الحشو نفسه شاهد: لو لم تُكتب قطعة حشو كاملة منذ السماحية فالأنبوب
+        # محجوب/الخيط ميت، حتى لو بدت «ثواني» FFmpeg حديثة بسبب قفزة طوابع.
+        emit = float(sess.get('fill_emit_at') or 0)
+        if emit and now - emit > grace:
+            return True
+        # تقدّم خرج أسرع بكثير من الزمن الحقيقي أثناء الحشو ليس تسليمًا حيًا:
+        # إنه قفزة خطّ زمني (خياطة فاسدة) يتجاهلها يوتيوب كـ noData بينما يبدو
+        # العدّاد المحلي سعيدًا. لا نمنحه حصانة الحشو.
+        start = sess.get('fill_out_start')
+        if start is not None and float(output_seconds) - float(start) > (now - since) + 15.0:
+            return True
+        return False
 
     @staticmethod
     def _fill_write_renew_allowed(sess):
@@ -734,8 +749,14 @@ class Sender:
         until = float(sess.get('fill_until') or 0)
         if until and now >= until:
             return False
+        grace = Sender._fill_output_grace()
         ff_last = float(sess.get('ff_last') or 0)
-        return not ff_last or now - ff_last <= Sender._fill_output_grace()
+        if ff_last and now - ff_last > grace:
+            return False
+        emit = float(sess.get('fill_emit_at') or 0)
+        if emit and now - emit > grace:
+            return False
+        return True
 
     @staticmethod
     def _deadline_base(sess):
@@ -1323,6 +1344,7 @@ class Sender:
                         if fill_state['started'] is None:
                             fill_state['started']=now_f;fill_state['last_emit']=0.0
                             sess['fill_since']=now_f;sess['fill_until']=now_f+fill_max+25.0
+                            sess['fill_out_start']=max(0.0,float(progress['seconds']))
                             self.log(user,'[FILL] صمت المصدر %.0f ث؛ حشو بإطار مجمّد حتى لا يرى يوتيوب فجوة (سقف %.0f ث)'%(silent_for,fill_max))
                             log_event(user,'GAP_FILL_START',{'silent_seconds':round(silent_for,1),'cap_seconds':fill_max,'silent_audio':bridge.fill_audio_ready()})
                             telemetry_event(tele_key,user,'GAP_FILL_START',{'silent_seconds':round(silent_for,1),'cap_seconds':fill_max,'silent_audio':bridge.fill_audio_ready()})
@@ -1335,11 +1357,25 @@ class Sender:
                         try:
                             with sess['stdin_lock']:
                                 if time.monotonic()-float(sess.get('last') or 0)<fill_after:continue
-                                view=memoryview(data)
-                                while view:
-                                    n=p.stdin.write(view)
-                                    if not n:raise BrokenPipeError()
-                                    view=view[n:]
+                                # لا كتابة خام محظورة هنا: أنبوب ممتلئ كان يُبقي خيط
+                                # الحشو (وقفل stdin معه) معلّقًا بلا مهلة، فيتجمّد
+                                # الانبعاث ولا يرى الحارس إلا عدّادات مضلّلة. نفس
+                                # مهلة المضخّة: تجديد فقط أثناء تقدّم خرج حقيقي.
+                                fill_limit=self._stall_seconds()
+                                if fill_limit:
+                                    self._write_deadline(p.stdin,data,
+                                                         self._deadline_base(sess)+fill_limit,sess)
+                                else:
+                                    view=memoryview(data)
+                                    while view:
+                                        n=p.stdin.write(view)
+                                        if not n:raise BrokenPipeError()
+                                        view=view[n:]
+                        except SourceStalled as e:
+                            sess['output_failure']=True
+                            sess['error']=str(e)
+                            sess['filling']=False
+                            return
                         except (BrokenPipeError,OSError,ValueError):
                             return
                         fill_state['emitted']+=1;fill_state['last_emit']=time.monotonic();sess['fill_emit_at']=fill_state['last_emit']
