@@ -1277,8 +1277,8 @@ class Sender:
                             if fill_state['started'] is not None:
                                 filled_for=now_f-fill_state['started']
                                 self.log(user,'[FILL] عاد المصدر بعد %.0f ث حشو (%d إطارًا مجمّدًا)؛ الاستئناف في نفس اتصال يوتيوب بلا إعادة نشر'%(filled_for,fill_state['emitted']))
-                                log_event(user,'GAP_FILL_END',{'filled_seconds':round(filled_for,1),'frames':fill_state['emitted']})
-                                telemetry_event(tele_key,user,'GAP_FILL_END',{'filled_seconds':round(filled_for,1),'frames':fill_state['emitted']})
+                                log_event(user,'GAP_FILL_END',{'filled_seconds':round(filled_for,1),'frames':fill_state['emitted'],'silent_audio':bridge.fill_audio_ready()})
+                                telemetry_event(tele_key,user,'GAP_FILL_END',{'filled_seconds':round(filled_for,1),'frames':fill_state['emitted'],'silent_audio':bridge.fill_audio_ready()})
                                 fill_state['started']=None;fill_state['emitted']=0
                             sess['filling']=False
                             continue
@@ -1288,13 +1288,13 @@ class Sender:
                             fill_state['started']=now_f;fill_state['last_emit']=0.0
                             sess['fill_since']=now_f;sess['fill_until']=now_f+fill_max+25.0
                             self.log(user,'[FILL] صمت المصدر %.0f ث؛ حشو بإطار مجمّد حتى لا يرى يوتيوب فجوة (سقف %.0f ث)'%(silent_for,fill_max))
-                            log_event(user,'GAP_FILL_START',{'silent_seconds':round(silent_for,1),'cap_seconds':fill_max})
-                            telemetry_event(tele_key,user,'GAP_FILL_START',{'silent_seconds':round(silent_for,1),'cap_seconds':fill_max})
+                            log_event(user,'GAP_FILL_START',{'silent_seconds':round(silent_for,1),'cap_seconds':fill_max,'silent_audio':bridge.fill_audio_ready()})
+                            telemetry_event(tele_key,user,'GAP_FILL_START',{'silent_seconds':round(silent_for,1),'cap_seconds':fill_max,'silent_audio':bridge.fill_audio_ready()})
                         if now_f-fill_state['started']>fill_max:
                             sess['filling']=False;continue
                         sess['filling']=True;sess['filling_at']=now_f
                         if now_f-fill_state['last_emit']<fill_step/1000.0*0.95:continue
-                        data=bridge.freeze_bytes(fill_step)
+                        data=bridge.freeze_span_bytes(fill_step)
                         if not data:continue
                         try:
                             with sess['stdin_lock']:

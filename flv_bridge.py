@@ -55,6 +55,71 @@ def _set_tag_ts(header, ts):
     header[6] = ts & 0xFF
     header[7] = (ts >> 24) & 0xFF
 
+_AAC_RATES = (96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050,
+              16000, 12000, 11025, 8000, 7350)
+# Silent AAC raw frames digitized from an actual encode of digital silence
+# (zero-spectral CPE/SCE). A raw AAC frame carries no sample rate, so the same
+# frame decodes as 1024 silent samples at whatever core rate is configured.
+_AAC_SILENCE = {1: bytes.fromhex('01182007'), 2: bytes.fromhex('211004608c1c')}
+
+def _asc_info(asc):
+    """Parse AudioSpecificConfig bits.
+
+    Returns ``(channels, is_he, out_rate_index)`` or ``None``; the rate index
+    addresses ``_AAC_RATES`` and names the sample rate the decoder outputs:
+    the plain rate for LC, the SBR rate for HE. Handles explicit SBR (object
+    5/29: header rate is the output rate, the extension rate is the core) and
+    backward-compatible SBR (object 2 core ASC followed by the 0x2B7 sync
+    extension, which is TikTok's layout).
+    """
+    if not asc or len(asc) < 2:
+        return None
+    bits = ''.join(format(b, '08b') for b in asc)
+    pos = 0
+
+    def take(n):
+        nonlocal pos
+        if pos + n > len(bits):
+            raise ValueError('short ASC')
+        value = int(bits[pos:pos + n] or '0', 2)
+        pos += n
+        return value
+
+    try:
+        obj = take(5)
+        if obj == 31:
+            obj = 32 + take(6)
+        sfi = take(4)
+        if sfi == 15:
+            take(24)
+        chan = take(4)
+        out_idx, he = (sfi if sfi != 15 else None), False
+        if obj in (5, 29):
+            he = True
+            take(5)                        # extension object (the LC core)
+            if take(1):                    # sbrPresentFlag
+                take(4)                    # core rate index (fill cadence is
+                # stamped at the OUTPUT rate instead; see freeze_span_bytes)
+        elif obj in (1, 2, 3, 4):
+            take(1)                        # frameLengthFlag
+            if take(1):                    # dependsOnCoreCoder
+                take(14)
+            take(1)                        # extensionFlag
+            if len(bits) - pos >= 16 and int(bits[pos:pos + 11], 2) == 0x2B7:
+                take(11)
+                take(5)                    # extensionAudioObjectType (SBR)
+                if take(1):                # sbrPresentFlag
+                    he = True
+                    ext_idx = take(4)
+                    out_idx = ext_idx if ext_idx != 15 else None
+        if chan <= 0 or (he and out_idx is None):
+            return None
+        if not he and out_idx is None:
+            return None                    # explicit 24-bit rate: unsupported
+        return chan, he, out_idx
+    except (ValueError, IndexError):
+        return None
+
 
 class FLVBridge:
     def __init__(self,detect_format_change=False,allow_raise=None,user='',event_logger=None):
@@ -81,6 +146,10 @@ class FLVBridge:
         self._last_keyframe_tag=None  # آخر وسم إطار مفتاحي مُرسل كاملًا: مادة حشو الفجوات
         self._await_keyframe=False    # بوّابة الاستئناف: لا إطارات مرجعية حتى أول مفتاحي نظيف
         self._gate_dropped=0
+        self.audio_cfg=None;self.audio_he=False
+        self._audio_out_idx=None;self._audio_channels=None;self._audio_frame_ms=None
+        self._audio_seq_payload=None;self._audio_byte0=0xAF
+        self._fill_cursor=None;self._fill_declared_lc=False
     def _event(self,event,details):
         try:self.event_logger(self.user,event,details)
         except Exception:pass
@@ -118,6 +187,7 @@ class FLVBridge:
         self.skip_file_header=True
         self.skip_script=True
         self.skip_same_cfg=True
+        self._fill_cursor=None
         self.ts_bias_pending=self.last_out_ts is not None
         # الخياطة الجديدة قد تبدأ من منتصف GOP: إطاراتها المرجعية تشير إلى صور لم
         # تصل يوتيوب/المُرمِّز قط، وتمريرها يرسم رصاصيًا وألوان تشويش عند المشاهدين
@@ -138,6 +208,60 @@ class FLVBridge:
         self.ts_bias_pending=True
         return bytes(header)+self._last_keyframe_tag[11:]
 
+    @staticmethod
+    def _make_tag(kind,ts,payload):
+        header=bytearray(11);header[0]=kind
+        header[1:4]=len(payload).to_bytes(3,'big')
+        _set_tag_ts(header,ts)
+        return bytes(header)+payload+(11+len(payload)).to_bytes(4,'big')
+
+    def fill_audio_ready(self):
+        """True when a silent-AAC fill can accompany the frozen keyframe."""
+        return (self.audio_cfg is not None and self._audio_frame_ms is not None
+                and self._audio_channels in _AAC_SILENCE)
+
+    def _lc_seq_payload(self):
+        """Plain AAC-LC sequence-header payload at the source output rate."""
+        value=(2<<11)|((self._audio_out_idx or 0)<<7)|((self._audio_channels or 0)<<3)
+        return bytes([self._audio_byte0,0])+value.to_bytes(2,'big')
+
+    def freeze_span_bytes(self,step_ms=2000):
+        """Frozen keyframe for one fill step plus silent AAC covering the span.
+
+        TikTok audio is HE-AAC: a bare AAC-LC silent frame under an HE header
+        makes decoders spam SBR errors and can starve the audio track, which
+        is what lets the YouTube leg die while only video trickles. So a fill
+        that needs audio first re-declares plain LC *at the same output
+        sample rate the HE decoder was producing* (one replacement sequence
+        header, the same in-stream mechanism the video path already relies
+        on), emits silent frames at the exact 1024-sample cadence, and
+        ``feed()`` restores the source's own HE header in front of the first
+        returning real frame. Keeping the rate constant matters: declaring
+        the 24 kHz core rate instead was measured to make the publisher's
+        ``aresample=async`` chain stretch the fill span ~2x and park the
+        returning audio tens of seconds behind the picture. Without usable
+        audio state this degrades to the historical video-only fill.
+        """
+        video=self.freeze_bytes(step_ms)
+        if video is None:return None
+        if os.getenv('YOUTUBE_FILL_AUDIO','1').strip().lower() in ('0','off','false','no'):
+            return video
+        if not self.fill_audio_ready():return video
+        end=self.last_out_ts
+        silent=_AAC_SILENCE[self._audio_channels]
+        parts=[]
+        if self._fill_cursor is None or self._fill_cursor<end-2*max(40,int(step_ms)):
+            # مرساة جديدة: بداية هذا المدى (أو مؤشر قديم تركه استئناف بصري فقط)
+            self._fill_cursor=float(end-max(40,int(step_ms)))
+            if self.audio_he and not self._fill_declared_lc:
+                parts.append(self._make_tag(8,int(self._fill_cursor),self._lc_seq_payload()))
+                self._fill_declared_lc=True
+        while self._fill_cursor<end-1:
+            parts.append(self._make_tag(8,int(round(self._fill_cursor)),
+                                        bytes([self._audio_byte0,1])+silent))
+            self._fill_cursor+=self._audio_frame_ms
+        return b''.join(parts)+video
+
     def feed(self,chunk):
         self.buffer.extend(chunk);output=bytearray()
         if not self.header_done:
@@ -155,7 +279,7 @@ class FLVBridge:
             if len(self.buffer)-offset<total:break
             body=bytes(self.buffer[offset+11:offset+11+size]);tag_type=header[0]
             if tag_type & 0x20:raise ValueError('Filtered/encrypted FLV tag is unsupported')
-            kind = tag_type & 31;raw_ts=_tag_ts(header)
+            kind = tag_type & 31;raw_ts=_tag_ts(header);audio_prepend=False
             if kind==18 and self.skip_script:
                 offset+=total
                 continue
@@ -209,6 +333,26 @@ class FLVBridge:
                         if previous is not None and not changed:
                             offset+=total
                             continue
+            if kind==8 and len(body)>=2 and (body[0]>>4)==10:  # AAC audio
+                self._audio_byte0=body[0]
+                if body[1]==0:  # sequence header: learn the source audio config
+                    self.audio_cfg=body[2:]
+                    self._audio_seq_payload=bytes(body)
+                    parsed=_asc_info(body[2:])
+                    if parsed:
+                        self._audio_channels,self.audio_he,self._audio_out_idx=parsed
+                        self._audio_frame_ms=1024.0/_AAC_RATES[self._audio_out_idx]*1000.0
+                    else:
+                        self._audio_frame_ms=None
+                    # المصدر نفسه أعاد الإعلان: أي إعلان LC من حشونا انتهى أمره
+                    self._fill_declared_lc=False
+                elif body[1]==1:  # real frame
+                    if self._fill_declared_lc and self._audio_seq_payload is not None:
+                        # أول إطار حقيقي بعد حشو صامت معلَن LC: نستعيد ترويسة
+                        # المصدر (HE) قبله مباشرة فيُفكّ كما كان قبل الصمت.
+                        audio_prepend=True
+                        self._fill_declared_lc=False
+                    self._fill_cursor=None
             if self.ts_bias_pending:
                 self.ts_bias=(self.last_out_ts or 0)+40-raw_ts
                 self.ts_bias_pending=False
@@ -243,6 +387,8 @@ class FLVBridge:
             header[1:4]=len(body).to_bytes(3,'big')
             tag_bytes=bytes(header)+body+(11+len(body)).to_bytes(4,'big')
             if is_keyframe:self._last_keyframe_tag=tag_bytes
+            if audio_prepend:
+                output.extend(self._make_tag(8,out_ts,self._audio_seq_payload))
             output.extend(tag_bytes)
             offset+=total
         if offset:del self.buffer[:offset]

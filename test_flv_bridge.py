@@ -268,5 +268,44 @@ check('resumed source is spliced after the filler clock',
 check('filler does not rewrite the resumed frame body',
       rtags and rtags[0][2]==coded('avc1',VIDEO_H,frame=2))
 
+# --- A/V gap filler: silent AAC spans keep the audio leg alive too ---
+HE_ASC=bytes.fromhex('131056e598');SIL_STEREO=b'\xaf\x01'+bytes.fromhex('211004608c1c')
+b3=FLVBridge(user='alice',event_logger=lambda *a:None)
+b3.feed(flv(tag(9,1000,seq('avc1',AVC_A)),tag(8,1000,b'\xaf\x00'+HE_ASC),
+            tag(9,1000,coded('avc1',VIDEO_A,frame=1)),tag(8,1042,b'\xaf\x01\x54\x54'),
+            tag(9,1080,coded('avc1',VIDEO_H,frame=2))))
+check('bridge learns the HE-AAC source config',b3.fill_audio_ready() and b3.audio_he)
+span1=b3.freeze_span_bytes(2000);span2=b3.freeze_span_bytes(2000)
+stags=parse(b'FLV\x01\x05\x00\x00\x00\x09\x00\x00\x00\x00'+span1+span2)
+aud=[t for t in stags if t[0]==8];vid=[t for t in stags if t[0]==9]
+check('HE fill first re-declares plain LC at the output rate',
+      aud and aud[0][2]==b'\xaf\x00\x11\x90',str(aud[:1]))
+frames=[t for t in aud if t[2]==SIL_STEREO]
+check('silent AAC frames fill both spans at 1024-sample cadence',
+      184<=len(frames)<=190,str(len(frames)))
+diffs=[b-a for a,b in zip([t[1] for t in frames],[t[1] for t in frames[1:]])]
+check('silent frame timestamps step ~21.3ms (48kHz output rate)',
+      diffs and all(d in (21,22) for d in diffs),str(diffs[:6]))
+check('each fill span still ends on the frozen keyframe',
+      [t[1] for t in vid]==[3080,5080],str([t[1] for t in vid]))
+back=b3.feed(tag(8,1100,b'\xaf\x01\x54\x54'))
+btags=parse(b'FLV\x01\x05\x00\x00\x00\x09\x00\x00\x00\x00'+back)
+check('first real frame after an LC fill is preceded by the source HE header',
+      len(btags)==2 and btags[0][2]==b'\xaf\x00'+HE_ASC and btags[1][2]==b'\xaf\x01\x54\x54',
+      str(btags))
+check('restored header keeps the spliced timeline',btags and btags[0][1]==btags[1][1]>=5080,str(btags))
+# Pure-LC source: silent frames ride under the original header, no switching.
+b4=FLVBridge(user='alice',event_logger=lambda *a:None)
+b4.feed(flv(tag(9,1000,seq('avc1',AVC_A)),tag(8,1000,b'\xaf\x00\x12\x10'),
+            tag(9,1000,coded('avc1',VIDEO_A,frame=1)),tag(8,1023,b'\xaf\x01\x54\x54'),
+            tag(9,1040,coded('avc1',VIDEO_H,frame=2))))
+span=b4.freeze_span_bytes(2000)
+ltags=parse(b'FLV\x01\x05\x00\x00\x00\x09\x00\x00\x00\x00'+span)
+laud=[t for t in ltags if t[0]==8]
+check('LC fill emits no replacement header',
+      laud and all(t[2]==SIL_STEREO for t in laud),str(laud[:2]))
+ldiffs=[b-a for a,b in zip([t[1] for t in laud],[t[1] for t in laud[1:]])]
+check('LC silent cadence is ~23.2ms (44.1kHz)',ldiffs and all(d in (23,24) for d in ldiffs),str(ldiffs[:6]))
+
 print('\n%d passed, %d failed'%(passed,failed))
 sys.exit(1 if failed else 0)
