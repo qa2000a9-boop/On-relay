@@ -187,4 +187,60 @@ class PublishDisciplineTests(unittest.TestCase):
         self.mgr._note_early_exit('alice',s,11.0)
         self.assertNotIn('alice',self.mgr._publish_wait)  # رجوع المصدر سريع دائمًا
 
+class DualIngestTests(unittest.TestCase):
+    """v2.41: النشر المتزامن على الاستقبالين هو الوفرة الرسمية. موت ساق واحدة
+    (152 ثم عاصفة 187، 2026-10-21) لا يجوز أن يوقف البث ما دامت الأخرى حيّة."""
+    def setUp(self):
+        self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
+        self.mgr=ManagedYouTube('/bin/true',lambda u:None,lambda *a:None,lambda:['alice'],
+                               pathlib.Path(self.tmp.name)/'journal.json')
+        self.mgr.journal.change(lambda d:d.update(channel={'id':'CHANNEL'},streams={'alice':{'id':'STREAM'}}))
+        self.primary='rtmps://a.rtmps.youtube.com/live2/test-ingest-only'
+        self.backup='rtmps://b.rtmps.youtube.com:443/live2/test-ingest-only?backup=1'
+        self.mgr._ingest_routes['alice']={'urls':[self.primary,self.backup],
+            'channel_id':'CHANNEL','stream_id':'STREAM'}
+        self.mgr.destinations['alice']=self.primary
+
+    def test_destinations_are_simultaneous_pair_in_preference_order(self):
+        self.assertEqual(self.mgr.ingest_destinations('alice'),[self.primary,self.backup])
+        self.assertTrue(self.mgr.switch_ingest_route('alice'))
+        self.assertEqual(self.mgr.ingest_destinations('alice'),[self.backup,self.primary])
+
+    def test_destinations_fall_back_to_single_after_ownership_change(self):
+        self.mgr.journal.change(lambda d:d.update(channel={'id':'OTHER'}))
+        self.assertEqual(self.mgr.ingest_destinations('alice'),[self.primary])
+
+    def test_destinations_single_when_dual_disabled(self):
+        with patch.dict(os.environ,{'YOUTUBE_DUAL_INGEST':'off'}):
+            self.assertEqual(self.mgr.ingest_destinations('alice'),[self.primary])
+
+    def test_command_tee_fans_out_to_both_legs(self):
+        s=Sender('/bin/true',lambda *a:None);s.mode_override='copy'
+        args=s.command(self.primary,{'codec':'h264'},extra_destinations=[self.backup])
+        joined=' '.join(args)
+        self.assertIn('tee',args)
+        self.assertIn(self.primary,joined);self.assertIn(self.backup,joined)
+        self.assertEqual(joined.count('onfail=ignore'),2)
+        self.assertTrue(args[-1].endswith(self.backup))  # الوجهة داخل المواصفة لا بعدها
+        self.assertNotIn('rtmp_enhanced_codecs',joined)  # h264: لا إعلان معزّز
+
+    def test_command_tee_advertises_hvc1_on_each_leg_for_hevc(self):
+        s=Sender('/bin/true',lambda *a:None);s.mode_override='copy'
+        args=s.command(self.primary,{'codec':'h265'},extra_destinations=[self.backup])
+        self.assertEqual(' '.join(args).count('rtmp_enhanced_codecs=hvc1'),2)
+
+    def test_command_single_destination_is_unchanged(self):
+        s=Sender('/bin/true',lambda *a:None);s.mode_override='copy'
+        args=s.command(self.primary,{'codec':'h264'})
+        self.assertEqual(args[-1],self.primary)
+        self.assertNotIn('tee',args)
+
+    def test_dual_legs_need_two_distinct_safe_urls(self):
+        self.assertEqual(Sender._dual_legs(self.primary,[]),[])
+        self.assertEqual(Sender._dual_legs(self.primary,[self.primary]),[])
+        self.assertEqual(Sender._dual_legs(self.primary,[self.backup]),
+                         [self.primary,self.backup])
+        with patch.dict(os.environ,{'YOUTUBE_DUAL_INGEST':'0'}):
+            self.assertEqual(Sender._dual_legs(self.primary,[self.backup]),[])
+
 if __name__=='__main__':unittest.main(argv=[sys.argv[0]],verbosity=2)

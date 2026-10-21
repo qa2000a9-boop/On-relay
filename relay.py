@@ -572,7 +572,38 @@ class Sender:
             return []
         return ['-rtmp_enhanced_codecs', 'hvc1'] if self.hevc_payload(candidate) else []
 
-    def command(self,destination,candidate=None):
+    @staticmethod
+    def _dual_legs(destination,extra_destinations):
+        """وجهات النشر المتزامن الآمنة للمروحة: الأساسي ثم الاحتياطي، بلا مكرّر ولا
+        فواصل tee داخل أي عنوان. النشر المزدوج هو آلية يوتيوب الرسمية للوفرة:
+        بثّان متزامنان لنفس الحدث، فإذا مات الأساسي أكمل الاحتياطي أمام المشاهدين
+        بدل أن يبدأ الناشر من الصفر فيُرفض عند الفتح (187) لدقائق — حادثة
+        2026-10-21 21:19Z: موت 152 ثم ست جلسات 187 وبطاقة noData لـ3د42ث."""
+        if str(os.getenv('YOUTUBE_DUAL_INGEST','1')).strip().lower() in ('0','off','false','no'):
+            return []
+        legs=[]
+        for url in [destination]+list(extra_destinations or []):
+            url=str(url or '')
+            if (url.startswith(('rtmp://','rtmps://')) and url not in legs
+                    and '|' not in url and ']' not in url):
+                legs.append(url)
+        return legs if len(legs)>=2 else []
+
+    @staticmethod
+    def _tee_spec(legs,enhanced):
+        """مواصفة tee بساق FLV لكل وجهة: onfail=ignore يعني أن ساقًا ميتة (رفض فتح
+        أو قطع منتصف البث) تُسقَط وحدها وتكمل أختها — مُختبَر محليًا على ffmpeg
+        7.0.2: قتل خادم RTMP بعد 4ث من بث 8ث فأكملت ساق الملف 8.02ث كاملة ورجع
+        الناشر 0. مهلة كتابة قصيرة لكل ساق (8ث بدل 20) حتى لا تُسمّم ساق محجوبة
+        أختها عبر خيط المروحة المشترك أكثر من ثوانٍ قبل أن تُسقَط."""
+        try:rw=str(int(os.getenv('YOUTUBE_DUAL_RW_TIMEOUT','8000000')))
+        except (TypeError,ValueError):rw='8000000'
+        opts='f=flv:onfail=ignore:flvflags=no_duration_filesize'
+        if enhanced:opts+=':rtmp_enhanced_codecs=hvc1'
+        opts+=':rw_timeout='+rw
+        return '|'.join('[%s]%s'%(opts,url) for url in legs)
+
+    def command(self,destination,candidate=None,extra_destinations=None):
         # إعلان Enhanced-RTMP يُقاس على الترميز المدفوع فعلًا؛ ملفات الاختبار المحلية لا بروتوكول لها.
         mode=self.send_mode()
         self.active_mode=mode
@@ -665,11 +696,22 @@ class Sender:
                     '-recovery_wait_time',os.getenv('YOUTUBE_RECOVERY_WAIT','1'),
                     '-queue_size',str(q),'-timeshift',str(ts)]
             else:
-                # N26: خرج مباشر بلا مخزن يكذب على الحارس — تقدم out_time هنا يعني تسليمًا فعليًا.
-                output=['-flvflags','no_duration_filesize','-f','flv']
+                # v2.41: بلا timeshift ومع وجهة احتياطية معروفة، الخرج مروحة tee إلى
+                # الاستقبالين معًا (انظر _dual_legs) — الوفرة عند يوتيوب نفسه لا عند
+                # إعادة فتحنا. بلا احتياطي يبقى خرج N26 المباشر كما هو: تقدم out_time
+                # يعني تسليمًا فعليًا، بلا مخزن يكذب على الحارس.
+                legs=self._dual_legs(destination,extra_destinations)
+                if legs:
+                    output=['-f','tee',self._tee_spec(legs,enhanced)]
+                else:
+                    output=['-flvflags','no_duration_filesize','-f','flv']
         else:
             output=['-flvflags','no_duration_filesize','-f','flv']
         ta=self.input_args(candidate)
+        # مع المروحة تسكن الوجهات وإعلان hvc1 ومهلة الكتابة داخل مواصفة كل ساق؛
+        # إلحاق الوجهة المفردة أو الخيارات العامة بعد tee يُفسد الأمر كله.
+        tail=list(output) if (network and output[:1]==['-f'] and 'tee' in output) else \
+            [*enhanced,'-rw_timeout','20000000',*output,destination]
         return [self.ffmpeg,'-hide_banner','-loglevel',('debug' if network and self.trace_rtmp else os.getenv('YOUTUBE_FFMPEG_LOGLEVEL','error')),
             '-nostats','-progress','pipe:1',
             *ta['input'],'-map','0:v:0','-map','0:a:0?',
@@ -680,7 +722,7 @@ class Sender:
             *video,'-c:a','aac','-profile:a',os.getenv('YOUTUBE_AUDIO_PROFILE','aac_low'),
             '-b:a',os.getenv('YOUTUBE_AUDIO_BITRATE','128k'),'-ar','48000','-ac',os.getenv('YOUTUBE_AUDIO_CHANNELS','2'),
             '-af','aresample=async=1:first_pts=0','-avoid_negative_ts','make_zero',
-            *enhanced,'-rw_timeout','20000000',*output,destination]
+            *tail]
     # ------- مهل المصدر (كلها من البيئة؛ القيم الافتراضية مبرَّرة أدناه) -------
     @property
     def stall_limit(self):
@@ -1115,7 +1157,7 @@ class Sender:
         codes = [c for c in codes if c]
         self.log(user, '[CLEANUP] أُوقف FFmpeg (%s%s)' % (reason, '؛ رمز الخروج ' + ','.join(map(str, codes)) if codes else ''))
 
-    def send(self, user, candidate, destination, stop, refresh=None):
+    def send(self, user, candidate, destination, stop, refresh=None, extra_destinations=None):
         """Push one rendition until it dies, the source stalls, or `stop` is set.
 
         الإشراف هنا على **البيانات** لا على العمليات: FFmpeg يبقى حيًا ومسرورًا وهو جالس
@@ -1176,7 +1218,7 @@ class Sender:
             if self.telemetry_key==tele_key:self.telemetry_key=None
         try:
             sess['src_metered'] = not hls          # HLS: FFmpeg يقرأ القائمة، فلا عدّاد مصدر لنا
-            args = self.command(destination, candidate)
+            args = self.command(destination, candidate, extra_destinations=extra_destinations)
             telemetry_observe(tele_key,{'mode':self.active_mode or self.send_mode(),
                                         'source_width':candidate.get('width'),
                                         'source_height':candidate.get('height'),
@@ -1210,8 +1252,10 @@ class Sender:
             with self.lock:
                 self.process = p
             self.log(user, '[RELAY] بدء FFmpeg ← %s (%s؛ mode=%s)' % (candidate['label'],
-                     'إعلان Enhanced-RTMP: hvc1' if '-rtmp_enhanced_codecs' in ' '.join(args)
+                     'إعلان Enhanced-RTMP: hvc1' if 'rtmp_enhanced_codecs' in ' '.join(args)
                      else 'FLV تقليدي: لا إعلان hvc1', self.active_mode or 'unknown'))   # لا إعادة ترميز في هذا الوضع: انقطاع copy لا يترك عملية ورائها
+            if extra_destinations and '-f' in args and 'tee' in args:
+                self.log(user, '[RELAY] نشر مزدوج متزامن: استقبال يوتيوب الأساسي والاحتياطي معًا على نفس الحدث — موت ساق واحدة لا يوقف البث أمام المشاهدين')
 
             def read_errors():
                 # يصنّف أخطاء FFmpeg المختارة؛ لا يُسرّب stderr خامًا ولا روابط البث — الذيل

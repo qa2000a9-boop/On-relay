@@ -531,6 +531,27 @@ class ManagedYouTube:
         # not after the query string, and neither endpoint nor key is persisted.
         return urlunparse((p.scheme,p.netloc,p.path.rstrip('/')+'/'+quote(str(key),safe=''),'',p.query,''))
 
+    def ingest_destinations(self,user):
+        """وجهات النشر المتزامن [المفضّلة الآن، ثم الباقي] من مسارات YouTube API
+        المحفوظة لهذا (قناة، مصدر) حصرًا — نفس حارس الملكية في switch_ingest_route
+        حتى لا تُنشر وجهة قناة/مصدر سابق على حدث جديد. النشر على الاستقبالين معًا
+        (لا التنقّل بينهما بعد الموت) هو وفرة يوتيوب الرسمية: الاحتياطي يصل قبل
+        الحاجة إليه، فموت الأساسي لا يمرّ بالمشاهدين. وجهة البيئة (env) تبقى
+        مفردة: لا زوج احتياطيًا موثّقًا لها. YOUTUBE_DUAL_INGEST=off يرجع للمفرد."""
+        single=self.destinations.get(user)
+        if str(os.getenv('YOUTUBE_DUAL_INGEST','1')).strip().lower() in ('0','off','false','no'):
+            return [single] if single else []
+        routes=self._ingest_routes.get(user) or {}
+        urls=list(routes.get('urls') or [])
+        d=self.journal.read()
+        if (len(urls)>=2 and routes.get('channel_id')==(d.get('channel') or {}).get('id')
+                and routes.get('stream_id')==(d.get('streams',{}).get(user) or {}).get('id')):
+            pref=int(self._ingest_preferred.get(user,0) or 0)
+            if 0<=pref<len(urls):
+                return [urls[pref]]+[u for i,u in enumerate(urls) if i!=pref]
+            return urls
+        return [single] if single else []
+
     def switch_ingest_route(self,user):
         routes=self._ingest_routes.get(user) or {}
         d=self.journal.read()
@@ -1234,12 +1255,15 @@ class ManagedYouTube:
                     # الوجهة تُقرأ في كل دورة: لو تغيّر مفتاح الاستقبال (إعادة استخدام المصدر أو
                     # إعادة ربط للحدث) بقي هذا الخيط يطرق الباب القديم بمفتاح قديم إلى الأبد.
                     destination = self.destinations.get(user) or destination
+                    dests = self.ingest_destinations(user) or ([destination] if destination else [])
+                    if dests: destination = dests[0]
                     try:
                         self.log(user,'[RELAY] @%s starting (%s)'%(user,self._source_brief(candidate)))
                         sender.telemetry_context={'event_key':key,'room_id':room_id,
                                                   'broadcast_id':(self.journal.read()['events'].get(key) or {}).get('broadcast_id','')}
                         if sender.send(user,candidate,destination,stop,
-                                       refresh=lambda: self._refresh_flv(user,getattr(sender,'current_candidate',None))):
+                                       refresh=lambda: self._refresh_flv(user,getattr(sender,'current_candidate',None)),
+                                       extra_destinations=dests[1:]):
                             sent=True
                             self._rendition_pin[user]=self._source_pin(getattr(sender,'current_candidate',None) or candidate)
                             sender.lock_gold(candidate)
