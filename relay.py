@@ -481,6 +481,9 @@ class Sender:
         if w >= 32 and h >= 32:
             w, h = self.youtube_safe_size(w, h)
             self._gop_w, self._gop_h = w, h
+            # v2.43: tall pictures (h/w >= 1.7, e.g. 1:2 phone 640x1280 / 720x1440 / 960x1920)
+            # are filled+cropped into the 9:16 canvas; others keep the letterbox pad.
+            self._gop_fill = bool(h >= w and (h / float(w)) >= 1.7)
         return (int(getattr(self, '_gop_w', 0) or 0), int(getattr(self, '_gop_h', 0) or 0))
 
     @staticmethod
@@ -504,10 +507,15 @@ class Sender:
         return w - w % 2, h - h % 2
 
     @staticmethod
-    def canvas(width,height):
+    def canvas(width,height,fill=False):
         # eval=frame: when TikTok hops size mid-session the filter keeps the *output*
         # WxH (and therefore the x264 SPS) unchanged. Default eval=init would reinit
         # the encoder → new SPS → YouTube app flash until reopen.
+        if fill:
+            # v2.43: a tall 1:2 phone picture in a 9:16 canvas was pillarboxed to 640 of 720
+            # px. Fill the width and centre-crop the excess height instead (output WxH unchanged).
+            return ('scale=w=%d:h=%d:force_original_aspect_ratio=increase:flags=lanczos:eval=frame,'
+                    'crop=%d:%d:(iw-ow)/2:(ih-oh)/2,setsar=1,format=yuv420p'%(width,height,width,height))
         return ('scale=w=%d:h=%d:force_original_aspect_ratio=decrease:flags=lanczos:eval=frame,'
                 'pad=%d:%d:(ow-iw)/2:(oh-ih)/2:color=black:eval=frame,setsar=1,format=yuv420p'%(width,height,width,height))
     def input_args(self,candidate):
@@ -631,7 +639,7 @@ class Sender:
                     if min(w,h)>cap_short or max(w,h)>cap_long:
                         scale=min(cap_short/min(w,h),cap_long/max(w,h))
                         self._gop_w=max(2,int(w*scale)//2*2);self._gop_h=max(2,int(h*scale)//2*2)
-                vf=self.canvas(self._gop_w,self._gop_h)
+                vf=self.canvas(self._gop_w,self._gop_h,fill=bool(getattr(self,'_gop_fill',False)))
                 bitrate=os.getenv('VIDEO_BITRATE','').strip() or '4500k'
             else:
                 width,height,bitrate=(1080,1920,'6000k') if mode=='fixed1080' else (720,1280,'4000k')
