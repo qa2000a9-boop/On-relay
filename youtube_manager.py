@@ -718,7 +718,8 @@ class ManagedYouTube:
             'nickname':name,'live_title':live_title,'title':title,'description':desc,
             'privacy':settings['privacy'],'created_at':time.time(),'note':'','adult_only':self._adult_account(user),
             'broadcast_id':None,'create_pending':False,'phase':'planned','bound':False,'was_live':False,
-            'closing':False,'last_poll':0,'offline_since':None,'offline_count':0}
+            'closing':False,'last_poll':0,'offline_since':None,'offline_count':0,
+            'start_window_since':0,'start_restarts':0}
         def change(d):d['events'][key]=ev
         self.journal.change(change);return True
     def ensure_broadcast(self,key):
@@ -963,6 +964,49 @@ class ManagedYouTube:
         try:hub.release_light(user)
         except Exception:pass
         self.log(user,'[RECOVERY] عودة موثّقة إلى COPY — نُسي وضع الترميز لهذا الحدث')
+
+    def _start_supervision(self,key,user,ev,life):
+        """مُشرف بدء يوتيوب (v2.42): حدثٌ قبل التأكيد المباشر ونحن ندفع إليه فعلًا منذ
+        أكثر من YOUTUBE_START_CONFIRM_SECONDS بلا انتقال إلى live يعني أن مرحلة البدء
+        علِقت — حادثة On ‏2026-10-21T23:45Z: دفع متواصل ~19د وصحة الاستقبال عالقة عند
+        ok مع «Bad secondary stream» مضاعفة، ولم يظهر البث للمشاهدين حتى أغلق المذيع
+        وفتح من جديد فبدأ مرسِل طازج فقبل يوتيوب خلال 15ث. إعادة تشغيل المرسِل هنا
+        تفعل ما فعله فتح المذيع من جديد — فتح الاستقبالين (أساسي+احتياطي) من الصفر —
+        دون انتظار المذيع، وبحدّ محاولات حتى لا تتحول إلى عاصفة إعادة تشغيل."""
+        try:confirm=max(30.0,float(os.getenv('YOUTUBE_START_CONFIRM_SECONDS','150')))
+        except (TypeError,ValueError):confirm=150.0
+        try:max_restarts=max(0,int(os.getenv('YOUTUBE_START_RESTART_MAX','3')))
+        except (TypeError,ValueError):max_restarts=3
+        if max_restarts<=0:return
+        entry=self.senders.get(key)
+        sender=entry.get('sender') if entry else None
+        pushing=False
+        if sender is not None:
+            try:pushing=bool(sender.alive())
+            except Exception:pushing=False
+        if not pushing:
+            # لا دفع فعليًا الآن: استرداد المصدر/الناشر له مساراته الخاصة؛ النافذة لا تُحتسب.
+            if ev.get('start_window_since'):
+                self.event_update(key,start_window_since=0)
+            return
+        now=time.time();since=float(ev.get('start_window_since') or 0)
+        if not since:
+            self.event_update(key,start_window_since=now);return
+        if now-since<confirm:return
+        attempts=int(ev.get('start_restarts') or 0)
+        if attempts>=max_restarts:
+            self.event_note(key,'تأخر تأكيد بدء يوتيوب رغم إعادة تشغيل الإرسال؛ نُبقي الدفع وننتظر تأكيد يوتيوب')
+            return
+        self.event_update(key,start_window_since=now,start_restarts=attempts+1)
+        log_event(user,'START_RECOVERY',{'life_cycle':life,'attempt':attempts+1,
+                                         'max_attempts':max_restarts,'waited_seconds':int(now-since)})
+        self.log(user,'[START-RECOVERY] يوتيوب لم يؤكد بدء الحدث بعد %dث (%s) رغم الدفع المتواصل؛ '
+                      'إعادة تشغيل الإرسال لفتح الاستقبالين من جديد (محاولة %d/%d)'
+                      %(int(now-since),life,attempts+1,max_restarts))
+        self.retry_at.pop(key,None)
+        self.stop_sender(key)
+        self.start_sender(key)
+        self.event_note(key,'أُعيد تشغيل الإرسال لاستكمال بدء يوتيوب (محاولة %d من %d)'%(attempts+1,max_restarts))
 
     def start_sender(self,key):
         # عقاب الوتيرة يجب أن يصمد أمام نقرات tick(): أي أن إعادة الاتصال المؤجّلة بسبب رفض
@@ -1766,6 +1810,7 @@ class ManagedYouTube:
             'phase':'live' if life=='live' else ('bound' if bound else 'created'),
             'bound':bound,'was_live':life=='live','closing':False,'last_poll':0,
             'offline_since':None,'offline_count':0,'youtube_status':life,
+            'start_window_since':0,'start_restarts':0,
             'resume_trusted':True}
         def change(d):
             d['events'][key]=ev
@@ -2203,6 +2248,15 @@ class ManagedYouTube:
             if not ev['was_live']:
                 self.event_update(key,was_live=True,phase='live')
                 self.log(user,'[LIVE] يوتيوب أكد أن الحدث مباشر: '+ev['broadcast_id'])
+            if ev.get('start_window_since') or ev.get('start_restarts'):
+                if int(ev.get('start_restarts') or 0)>0:
+                    self.log(user,'[START-RECOVERY] أكد يوتيوب بدء الحدث بعد %d إعادة تشغيل للإرسال'
+                                  %int(ev.get('start_restarts') or 0))
+                    log_event(user,'START_CONFIRMED_AFTER_RECOVERY',
+                              {'attempts':int(ev.get('start_restarts') or 0)})
+                self.event_update(key,start_window_since=0,start_restarts=0)
+            if str(ev.get('note') or '').startswith('يوتيوب يُكمل مرحلة بدء الحدث'):
+                self.event_note(key,'')
             # Now safe to ensure sender is running; viewer already watching
             self.start_sender(key)
             self.stream_health(key,user,ev)
@@ -2215,8 +2269,11 @@ class ManagedYouTube:
             # or apply the pre-start timeout to an already accepted transition.
             self.start_sender(key)
             self.event_update(key,phase='starting')
-            self.event_note(key,'يوتيوب يُكمل مرحلة بدء الحدث؛ نُبقي الإرسال حتى تأكيد الحالة المباشرة')
+            _cur=self.journal.read()['events'].get(key) or {}
+            if not str(_cur.get('note') or '').startswith('أُعيد تشغيل الإرسال'):
+                self.event_note(key,'يوتيوب يُكمل مرحلة بدء الحدث؛ نُبقي الإرسال حتى تأكيد الحالة المباشرة')
             self.stream_health(key,user,ev)
+            self._start_supervision(key,user,ev,life)
             return
 
         # life is expected to be 'ready' or 'testing' for a newly bound event
@@ -2231,6 +2288,7 @@ class ManagedYouTube:
 
         # life is ready/testing -> we need to push so streamStatus becomes active, then transition
         self.start_sender(key)
+        self._start_supervision(key,user,ev,life)
 
         # Transition to live if YouTube already sees an active stream
         # Only when we did a full poll; otherwise defer transition to next poll
