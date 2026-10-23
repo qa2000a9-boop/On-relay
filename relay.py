@@ -469,8 +469,15 @@ class Sender:
             return (self._gop_w, self._gop_h)
         if candidate and not (w and h):
             try:
-                w = int(candidate.get('width') or 0)
-                h = int(candidate.get('height') or 0)
+                # _select_source attaches dimensions parsed from the real FLV decoder record.
+                # Prefer them over TikTok's rendition label, which can remain at an earlier
+                # SD size while the served picture is already HD. Explicit w/h still wins.
+                pw,ph=int(candidate.get('probed_width') or 0),int(candidate.get('probed_height') or 0)
+                if pw>=32 and ph>=32:
+                    w,h=pw,ph
+                else:
+                    w = int(candidate.get('width') or 0)
+                    h = int(candidate.get('height') or 0)
             except (TypeError, ValueError):
                 w = h = 0
         try:
@@ -710,6 +717,12 @@ class Sender:
                 # يعني تسليمًا فعليًا، بلا مخزن يكذب على الحارس.
                 legs=self._dual_legs(destination,extra_destinations)
                 if legs:
+                    # Each tee leg opens its own FLV muxer. With x264, global extradata
+                    # makes both YouTube ingests receive the same SPS/PPS from the start;
+                    # without it YouTube can report resolutionMismatch / Bad secondary
+                    # stream and change the displayed aspect ratio (FFmpeg ticket #11527).
+                    # Copy already carries the bridge's decoder record and is unchanged.
+                    if mode!='copy':video+=['-flags:v','+global_header']
                     output=['-f','tee',self._tee_spec(legs,enhanced)]
                 else:
                     output=['-flvflags','no_duration_filesize','-f','flv']
@@ -1208,7 +1221,9 @@ class Sender:
         tele_meta={'candidate_label':candidate.get('label'),'candidate_brief':candidate.get('brief'),
                    'media':candidate.get('media'),'codec':candidate.get('codec'),
                    'quality_name':candidate.get('quality_name'),'width':candidate.get('width'),
-                   'height':candidate.get('height'),'declared_bitrate_kbps':candidate.get('bitrate')}
+                   'height':candidate.get('height'),'probed_width':candidate.get('probed_width'),
+                   'probed_height':candidate.get('probed_height'),
+                   'declared_bitrate_kbps':candidate.get('bitrate')}
         if isinstance(self.telemetry_context,dict):
             tele_meta.update(self.telemetry_context)
         self.telemetry_key=telemetry_start(user,tele_meta)

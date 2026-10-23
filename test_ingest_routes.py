@@ -229,6 +229,22 @@ class DualIngestTests(unittest.TestCase):
         args=s.command(self.primary,{'codec':'h265'},extra_destinations=[self.backup])
         self.assertEqual(' '.join(args).count('rtmp_enhanced_codecs=hvc1'),2)
 
+    def test_transcoded_tee_uses_global_video_header_on_both_flv_legs(self):
+        # Production evidence: YouTube resolutionMismatch / Bad secondary stream
+        # while one x264 sender fed primary+backup through tee. FFmpeg #11527
+        # documents the matching aspect-ratio symptom and the global-header fix.
+        s=Sender('/bin/true',lambda *a:None);s.mode_override='matchgop'
+        args=s.command(self.primary,{'codec':'h264','width':540,'height':960},
+                       extra_destinations=[self.backup])
+        self.assertIn('tee',args)
+        self.assertEqual(args[args.index('-flags:v')+1],'+global_header')
+
+    def test_copy_tee_does_not_add_encoder_only_global_header_flag(self):
+        s=Sender('/bin/true',lambda *a:None);s.mode_override='copy'
+        args=s.command(self.primary,{'codec':'h264'},extra_destinations=[self.backup])
+        self.assertIn('tee',args)
+        self.assertNotIn('-flags:v',args)
+
     def test_command_single_destination_is_unchanged(self):
         s=Sender('/bin/true',lambda *a:None);s.mode_override='copy'
         args=s.command(self.primary,{'codec':'h264'})

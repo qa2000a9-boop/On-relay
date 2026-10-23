@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 from urllib.parse import urlparse, urlunparse, quote
 from curl_cffi import requests
 from relay import RelayStartError, Sender, SourceStalled, source_http_headers
+from flv_bridge import FLVBridge
 from stream_monitor import log_event
 from telemetry import record_event as telemetry_event
 import inspect
@@ -1552,11 +1553,16 @@ class ManagedYouTube:
     def _source_magic(media):
         return b'#EXTM3U' if media=='hls' else b'FLV'
     def probe(self,user,candidate):
-        """Check the payload's first bytes before creating any public scheduled event.
+        """Validate the payload and, for FLV, read its real decoder canvas when readily available.
 
-        An FLV rendition must start with the 'FLV' signature, an HLS one with '#EXTM3U'
-        (TikTok's playlists are plain media playlists). Trusting the URL suffix — or the
-        caller's label — is exactly what made every .m3u8 source look broken.
+        An FLV rendition must start with the 'FLV' signature, an HLS one with '#EXTM3U'.
+        TikTok's rendition label can describe a different size from the AVC/HEVC configuration
+        actually served. The existing pre-start HTTP probe already opens the source, so parse its
+        first decoder record here instead of locking ``matchgop`` to that unreliable label.
+
+        The return remains truthy/falsy for existing callers. A mapping with ``width``, ``height``
+        and ``codec`` is returned when a real (>=32px) configuration arrives within the bounded
+        prefix; plain True preserves the old signature-only behavior when it does not.
         """
         media=(candidate or {}).get('media') or 'flv'
         want=self._source_magic(media);got=bytearray()
@@ -1564,10 +1570,36 @@ class ManagedYouTube:
             headers=source_http_headers(candidate.get('url'),user,self.headers_for),stream=True,timeout=20)
         try:
             r.raise_for_status()
+            if media=='hls':
+                for chunk in r.iter_content():
+                    got+=chunk
+                    if len(got)>=len(want):return bytes(got).startswith(b'#EXTM3U')
+                return False
+
+            try:max_bytes=max(4096,int(os.getenv('YOUTUBE_FLV_PROBE_BYTES','262144')))
+            except (TypeError,ValueError):max_bytes=262144
+            try:probe_seconds=max(0.2,float(os.getenv('YOUTUBE_FLV_PROBE_SECONDS','4')))
+            except (TypeError,ValueError):probe_seconds=4.0
+            # Observational parser only: probing must not duplicate STREAM_CONFIG or bitrate
+            # events in the persistent operational log. The real sender has its own bridge.
+            bridge=FLVBridge(user=user,event_logger=lambda *args:None)
+            deadline=time.monotonic()+probe_seconds;seen=0
             for chunk in r.iter_content():
-                got+=chunk
-                if len(got)>=len(want):return bytes(got[:len(want)])==want or (media=='hls' and bytes(got).startswith(b'#EXTM3U'))
-            return False
+                if not chunk:continue
+                seen+=len(chunk)
+                if len(got)<len(want):got+=chunk[:len(want)-len(got)]
+                if len(got)>=len(want) and bytes(got[:len(want)])!=want:return False
+                try:bridge.feed(chunk)
+                except (ValueError,IndexError):
+                    # A valid signature with a truncated prefix retains the old fallback: the
+                    # sender will try the candidate and its watchdog will classify any failure.
+                    return bytes(got[:len(want)])==want
+                size=bridge.video_size
+                if size and min(size)>=32:
+                    return {'width':int(size[0]),'height':int(size[1]),
+                            'codec':str(bridge.video_codec or '')}
+                if seen>=max_bytes or time.monotonic()>=deadline:break
+            return len(got)>=len(want) and bytes(got[:len(want)])==want
         finally:r.close()
     def codec_probe(self,candidate):
         """ffprobe the real payload; TikTok's labels describe the block, not what is served now.
@@ -1742,7 +1774,21 @@ class ManagedYouTube:
         for c in ordered:
             tagged={**c,'user':user}
             try:
-                if self.probe(user,c):
+                probed=self.probe(user,c)
+                if probed:
+                    if isinstance(probed,dict):
+                        try:w,h=int(probed.get('width') or 0),int(probed.get('height') or 0)
+                        except (TypeError,ValueError):w=h=0
+                        if w>=32 and h>=32:
+                            # Keep the rendition label/pin unchanged; these fields describe the
+                            # actual decoder record and are used only for the constant canvas.
+                            tagged['probed_width'],tagged['probed_height']=w,h
+                            tagged['probed_codec']=str(probed.get('codec') or '')
+                            try:declared=(int(c.get('width') or 0),int(c.get('height') or 0))
+                            except (TypeError,ValueError):declared=(0,0)
+                            if declared!=(w,h):
+                                self.log(user,'[SOURCE] FLV config %sx%s يخالف وصف المرشح %sx%s؛ سيُثبَّت الخرج على المقاس الحقيقي'%(
+                                    w,h,declared[0],declared[1]))
                     usable.append(tagged)
             except Exception as e:
                 self._probe_note=self.safe_error(e)

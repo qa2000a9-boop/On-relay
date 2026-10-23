@@ -72,13 +72,15 @@ class CopyRecoveryTests(unittest.TestCase):
 
 class CanvasCapTests(unittest.TestCase):
     def test_matchgop_canvas_is_capped_at_720_class(self):
-        # 960x1920 must fit inside the 720x1280 box (aspect preserved -> the
-        # canvas is 640x1280), never re-encode at the full 1920 height.
+        # 960x1920 is capped to a 640x1280 canvas, never re-encoded at the
+        # full 1920 height. Since v2.43 this tall 1:2 picture fills that canvas
+        # and center-crops the excess height instead of adding pillarbox bars.
         sender = Sender('/bin/true', lambda *a: None)
         sender.mode_override = 'matchgop'
         args = sender.command('out.flv', {'codec': 'h265', 'width': 960, 'height': 1920})
         vf = args[args.index('-vf') + 1]
-        self.assertIn('pad=640:1280', vf)
+        self.assertIn('crop=640:1280', vf)
+        self.assertNotIn('pad=640:1280', vf)
         self.assertNotIn('1920', vf)
 
     def test_safe_size_mapping_still_applies(self):
