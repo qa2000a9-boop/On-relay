@@ -103,7 +103,16 @@ def ffmpeg_output_failure(text):
         'error opening output', 'error writing', 'broken pipe', 'netstream.publish',
         'server error, publish')) or
         (('[out#' in low or 'publish stream' in low) and
-         any(x in low for x in ('error', 'failed', 'rejected', 'denied', 'unable', 'broken pipe'))))
+         any(x in low for x in ('error', 'failed', 'rejected', 'denied', 'unable', 'broken pipe'))) or
+        # FFmpeg 7.1 can report an RTMPS write timeout through the output filter
+        # instead of [out#].  The exact production line was:
+        # [vf#0:0] Error sending frames to consumers: Connection timed out
+        # Missing this mark made sender_loop blame/switch a healthy TikTok FLV
+        # to HLS even though the failed side was YouTube.  Keep the filter/output
+        # prefix requirement so an HTTP/HLS *input* timeout is not misclassified.
+        (('[out#' in low or '[vf#' in low or '[af#' in low) and
+         any(x in low for x in ('error sending frames to consumers',
+                                'connection timed out', 'connection reset by peer'))))
 
 
 def redact_stderr(text):

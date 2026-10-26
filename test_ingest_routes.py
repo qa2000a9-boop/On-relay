@@ -62,8 +62,16 @@ class DiagnosticTests(unittest.TestCase):
 
     def test_real_output_failures_still_classify(self):
         for line in ('NetStream.Publish.BadName','[out#0/flv] Error opening output: End of file',
-                     'Broken pipe','Failed to publish stream'):
+                     'Broken pipe','Failed to publish stream',
+                     '[vf#0:0 @ 0x55] Error sending frames to consumers: Connection timed out',
+                     '[af#0:0 @ 0x55] Error sending frames to consumers: Connection reset by peer'):
             self.assertTrue(ffmpeg_output_failure(line))
+
+    def test_source_network_timeouts_are_not_output_failures(self):
+        # A TikTok HTTP/HLS read timeout must still follow the source-recovery path.
+        for line in ('[https @ 0x55] Connection timed out',
+                     '[in#0/hls @ 0x55] Connection reset by peer'):
+            self.assertFalse(ffmpeg_output_failure(line))
 
     def test_handshake_trace_is_opt_in_and_local_file_stays_normal(self):
         s=Sender('/bin/true',lambda *a:None);s.mode_override='copy';s.trace_rtmp=True
