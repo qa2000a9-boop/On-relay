@@ -5,6 +5,7 @@ from zoneinfo import ZoneInfo
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
+import state_store
 
 class APIError(RuntimeError):
     def __init__(self, status, reason):
@@ -49,7 +50,9 @@ class Journal:
         self.path=path;self.lock=threading.RLock()
         try:self.path.parent.mkdir(parents=True,exist_ok=True)
         except OSError:pass
-        try:self.data=json.loads(path.read_text(encoding='utf-8'))
+        try:
+            self.data=state_store.load('youtube_journal') if state_store.enabled() else json.loads(path.read_text(encoding='utf-8'))
+            if self.data is None:raise FileNotFoundError('journal not initialized')
         except FileNotFoundError:
             self.data={'schema':7,'instance':uuid.uuid4().hex,'enabled':False,'channel':None,
                 'streams':{},'events':{},'history':[],'budget':{},'settings':dict(DEFAULT_SETTINGS)}
@@ -105,9 +108,12 @@ class Journal:
     def change(self,fn):
         with self.lock:
             new=copy.deepcopy(self.data);fn(new)
-            tmp=self.path.with_suffix('.tmp')
-            tmp.write_text(json.dumps(new,ensure_ascii=False),encoding='utf-8')
-            tmp.replace(self.path)
+            if state_store.enabled():
+                state_store.save('youtube_journal',new)
+            else:
+                tmp=self.path.with_suffix('.tmp')
+                tmp.write_text(json.dumps(new,ensure_ascii=False),encoding='utf-8')
+                tmp.replace(self.path)
             self.data=new
     def reserve(self,cost):
         day=datetime.now(ZoneInfo('America/Los_Angeles')).strftime('%Y-%m-%d')

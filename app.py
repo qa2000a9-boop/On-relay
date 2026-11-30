@@ -8,6 +8,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel
 from curl_cffi import requests
 import tiktok_auth
+import state_store
 from ingest import hub, env_rtmp_destination, rtmp_configured, format_session_title, APP_VERSION, max_concurrent_relays
 
 MSG=('تيك توك يحجب روابط البث لهذا الحساب (غرفة مقيدة بعمر 18+ أو جلسة تحتاج تحققًا)؛ '
@@ -150,7 +151,10 @@ def throttle_failure(user,msg,now=None):
 
 def save():
     with lock:
-        tmp=ROOT/'tasks.tmp';tmp.write_text(json.dumps({u:t['enabled'] for u,t in tasks.items()}));tmp.replace(ROOT/'tasks.json')
+        saved={u:t['enabled'] for u,t in tasks.items()}
+        if state_store.enabled():state_store.save('tasks',saved)
+        else:
+            tmp=ROOT/'tasks.tmp';tmp.write_text(json.dumps(saved));tmp.replace(ROOT/'tasks.json')
 
 def cleanup_entry(user):
     _stop_direct(user, 'delete')
@@ -447,7 +451,12 @@ from telemetry import read_records as telemetry_records, status as telemetry_sta
 def enabled_accounts():
     with lock:return [u for u,t in tasks.items() if t.get('enabled')]
 # Remember whether this is a fresh or replaced data directory before Journal creates a file.
-_journal_was_missing = not (ROOT/'youtube-api-state.json').exists()
+if state_store.enabled():
+    # Fail closed if PostgreSQL is unavailable: never invent an empty journal.
+    state_store.initialize()
+    _journal_was_missing = state_store.load('youtube_journal') is None
+else:
+    _journal_was_missing = not (ROOT/'youtube-api-state.json').exists()
 youtube=ManagedYouTube(FFMPEG,observe_session,log,enabled_accounts,ROOT/'youtube-api-state.json',headers_for=tiktok_headers)
 if FFPROBE:
     youtube.ffprobe=FFPROBE
@@ -906,7 +915,7 @@ def health_detail():
     return {'application':'running','monitor':'running' if _monitor_alive.is_set() else 'stopped',
             'youtube_manager':'running' if mgr else 'stopped',
             'accounts':n,'active_relays':hub.active_count(),'last_monitor_cycle':_last_monitor_cycle,
-            'last_error':last_error,'last_error_user':last_error_user,'version':APP_VERSION,'telemetry':telemetry_status(),'rtmp_configured':rtmp_configured(),
+            'last_error':last_error,'last_error_user':last_error_user,'version':APP_VERSION,'persistent_storage': 'postgresql' if state_store.enabled() else 'temporary-files','telemetry':telemetry_status(),'rtmp_configured':rtmp_configured(),
             'oauth_configured':youtube.api.configured(),'metadata_automation':_oauth_automation_on(),
             'broadcasters':per}
 
@@ -1118,8 +1127,14 @@ def _bootstrap_automation():
 @app.on_event('startup')
 def startup():
     load_tokens()
-    tasks_missing = not (ROOT/'tasks.json').exists()
-    try:saved=json.loads((ROOT/'tasks.json').read_text())
+    try:
+        if state_store.enabled():
+            saved=state_store.load('tasks')
+            tasks_missing=saved is None
+            if tasks_missing:saved={}
+        else:
+            tasks_missing = not (ROOT/'tasks.json').exists()
+            saved=json.loads((ROOT/'tasks.json').read_text())
     except FileNotFoundError:saved={}
     except (OSError,ValueError):
         logging.exception('Unable to restore task settings')
@@ -1128,7 +1143,9 @@ def startup():
     if not isinstance(saved,dict):
         log('system','صيغة ملف الحسابات غير صالحة');saved={}
     if tasks_missing and BOOTSTRAP_ACCOUNT:
-        try:saved={clean_user(BOOTSTRAP_ACCOUNT):True}
+        try:
+            saved={clean_user(BOOTSTRAP_ACCOUNT):True}
+            if state_store.enabled():state_store.save('tasks',saved)
         except ValueError:log('system','[BOOTSTRAP] اسم حساب تيك توك غير صالح')
     saved_items=list(saved.items())
     if MAX_ACCOUNTS is not None:saved_items=saved_items[:MAX_ACCOUNTS]
