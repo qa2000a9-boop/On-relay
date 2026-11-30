@@ -446,6 +446,8 @@ from stream_monitor import read_events
 from telemetry import read_records as telemetry_records, status as telemetry_status
 def enabled_accounts():
     with lock:return [u for u,t in tasks.items() if t.get('enabled')]
+# Remember whether this is a fresh or replaced data directory before Journal creates a file.
+_journal_was_missing = not (ROOT/'youtube-api-state.json').exists()
 youtube=ManagedYouTube(FFMPEG,observe_session,log,enabled_accounts,ROOT/'youtube-api-state.json',headers_for=tiktok_headers)
 if FFPROBE:
     youtube.ffprobe=FFPROBE
@@ -1071,9 +1073,52 @@ def action(user:str,action:str):
         _stop_direct(user, action)
     return {'ok':True}
 
+# Non-secret defaults can be overridden through Hostless. Never store Google credentials here.
+BOOTSTRAP_ACCOUNT=os.getenv('BOOTSTRAP_ACCOUNT','q0m66').strip()
+BOOTSTRAP_CHANNEL_ID=os.getenv('BOOTSTRAP_CHANNEL_ID','UCfaGSplWcAA6blOcgyLDliw').strip()
+
+def _bootstrap_automation():
+    # Only recover a missing journal. Explicitly disabled existing state is respected.
+    # Verify the OAuth channel and do not create duplicate YouTube broadcasts when the
+    # remote account already has live or upcoming events that cannot be reconciled.
+    for attempt in range(10):
+        if _monitor_stop.is_set():return
+        try:
+            with youtube.operations:
+                state=youtube.journal.read()
+                if state.get('enabled') or state.get('channel') or state.get('events'):
+                    return  # A human or the manager acted; never override them.
+                channel=youtube.api.call('channels',params={'part':'id,snippet','mine':'true'}).get('items',[])
+                if len(channel)!=1 or channel[0].get('id')!=BOOTSTRAP_CHANNEL_ID:
+                    log('youtube','[BOOTSTRAP] لم تتطابق القناة مع القناة المعتمدة؛ التفعيل التلقائي متوقف')
+                    return
+                page_token=None
+                for page in range(10):
+                    params={'part':'id,status','mine':'true','maxResults':50,'broadcastType':'all'}
+                    if page_token:params['pageToken']=page_token
+                    response=youtube.api.call('liveBroadcasts',params=params)
+                    # An unknown lifecycle fails closed as well. Examine every page.
+                    if any(item.get('status',{}).get('lifeCycleStatus') not in ('complete','revoked')
+                           for item in response.get('items',[])):
+                        log('youtube','[BOOTSTRAP] توجد أحداث يوتيوب لم تنتهِ؛ التفعيل متوقف لمنع تكرارها، افحص يوتيوب ثم فعّل يدوياً')
+                        return
+                    page_token=response.get('nextPageToken')
+                    if not page_token:break
+                if page_token:
+                    log('youtube','[BOOTSTRAP] تعذر فحص كل الأحداث؛ التفعيل متوقف للأمان')
+                    return
+                youtube.enable(BOOTSTRAP_CHANNEL_ID)
+            log('youtube','[BOOTSTRAP] تم التحقق من القناة وتفعيل الأتمتة')
+            return
+        except Exception as e:
+            # No credentials or raw network errors in the logs.
+            log('youtube','[BOOTSTRAP] تعذر استعادة الربط (%s)؛ المحاولة لاحقاً'%type(e).__name__)
+        _monitor_stop.wait(60)
+
 @app.on_event('startup')
 def startup():
     load_tokens()
+    tasks_missing = not (ROOT/'tasks.json').exists()
     try:saved=json.loads((ROOT/'tasks.json').read_text())
     except FileNotFoundError:saved={}
     except (OSError,ValueError):
@@ -1082,6 +1127,9 @@ def startup():
         saved={}
     if not isinstance(saved,dict):
         log('system','صيغة ملف الحسابات غير صالحة');saved={}
+    if tasks_missing and BOOTSTRAP_ACCOUNT:
+        try:saved={clean_user(BOOTSTRAP_ACCOUNT):True}
+        except ValueError:log('system','[BOOTSTRAP] اسم حساب تيك توك غير صالح')
     saved_items=list(saved.items())
     if MAX_ACCOUNTS is not None:saved_items=saved_items[:MAX_ACCOUNTS]
     for u,enabled in saved_items:
@@ -1091,6 +1139,8 @@ def startup():
         if not enabled:tasks[u]['status']='متوقف'
     threading.Thread(target=monitor_loop,daemon=True,name='global-monitor').start()
     youtube.restore()
+    if _journal_was_missing and BOOTSTRAP_CHANNEL_ID:
+        threading.Thread(target=_bootstrap_automation,daemon=True,name='youtube-bootstrap').start()
     log('system','[MONITOR] waiting')
 
 @app.on_event('shutdown')
